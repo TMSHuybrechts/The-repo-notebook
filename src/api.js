@@ -187,3 +187,17 @@ export const repoVerdict = (repo, refresh = false) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ refresh })
   }).then(json);
+
+export const autofixPlan = (repo, round, history) =>
+  fetch(`/api/notebook/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/autofix/plan`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ round, history })
+  }).then(json);
+
+export const autofixRun = (repo, command) =>
+  fetch(`/api/notebook/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/autofix/run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ command })
+  }).then(json);

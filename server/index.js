@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { buildGraph } from "./graph.js";
 import { buildSuggestions, tasteQueries } from "./suggest.js";
+import { AUTOFIX_MAX_ROUNDS, buildAutofixPrompt, parseAutofixPlan, validateCommand } from "./autofix.js";
 import { createRepoNotebookMcpServer, MCP_VERSION } from "../mcp/server.js";
 import { normalizeLocale, translate } from "../shared/i18n.js";
 
@@ -141,17 +142,22 @@ const resolveNpmCli = () => {
   return npmCliCache;
 };
 
-const commandSpec = (cmd, args) => {
-  // De Electron-schil draait de server met NODE_ENV=production,
-  // ELECTRON_RUN_AS_NODE=1 en PORT=<serverpoort>. Repo-kinderen mogen die
-  // niet erven: npm slaat met NODE_ENV=production alle devDependencies over
-  // (vite ontbreekt dan), dev-servers starten "in productie" en een geërfde
-  // PORT laat een repo op de poort van Repo Notebook zelf proberen draaien.
+// De Electron-schil draait de server met NODE_ENV=production,
+// ELECTRON_RUN_AS_NODE=1 en PORT=<serverpoort>. Repo-kinderen mogen die
+// niet erven: npm slaat met NODE_ENV=production alle devDependencies over
+// (vite ontbreekt dan), dev-servers starten "in productie" en een geërfde
+// PORT laat een repo op de poort van Repo Notebook zelf proberen draaien.
+const childEnv = () => {
   const env = { ...process.env };
   delete env.NODE_ENV;
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.PORT;
   delete env.HOST;
+  return env;
+};
+
+const commandSpec = (cmd, args) => {
+  const env = childEnv();
   if (cmd === "npm") {
     if (process.env.npm_execpath) {
       // process.execPath kan Electron zijn; enkel dat kind heeft de vlag
@@ -1303,7 +1309,7 @@ app.post("/api/notebook/:owner/:repo/start", async (req, res) => {
     }
 
     const started = await startCommand(repo, target, commands.start);
-    const updated = await patchRepo(repo, { lastStartCommand: commands.start.label, lastStartedAt: started.startedAt, lastError: null, lastDiagnosis: null });
+    const updated = await patchRepo(repo, { lastStartCommand: commands.start.label, lastStartedAt: started.startedAt, lastError: null, lastDiagnosis: null, lastAutofix: null });
     res.json({ status: "started", pid: started.pid, portWarning, repo: updated, runtime: await runtimeFor(updated) });
   } catch (error) {
     if (repo) await noteFailure(repo, "start", error.message);
@@ -1388,9 +1394,12 @@ const resolveAi = async () => {
   return { provider: "ollama", available: false, models: [] };
 };
 
-const callAi = async (prompt) => {
+// opts.json vraagt Ollama om gegarandeerd geldige JSON (format: "json");
+// opts.maxTokens geeft de cloud-providers ruimte voor langere antwoorden.
+const callAi = async (prompt, opts = {}) => {
   const ai = await resolveAi();
   if (!ai.available) return { available: false, provider: ai.provider };
+  const maxTokens = opts.maxTokens || 500;
 
   if (ai.provider === "ollama") {
     // Prefer a genuinely local model over any ":cloud" entry (those can bill).
@@ -1398,7 +1407,13 @@ const callAi = async (prompt) => {
     const res = await fetch(`${ollamaHost()}/api/chat`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model, stream: false, options: { temperature: 0.4 }, messages: [{ role: "user", content: prompt }] }),
+      body: JSON.stringify({
+        model,
+        stream: false,
+        ...(opts.json ? { format: "json" } : {}),
+        options: { temperature: opts.json ? 0.2 : 0.4 },
+        messages: [{ role: "user", content: prompt }]
+      }),
       signal: AbortSignal.timeout(120000)
     });
     if (!res.ok) throw new Error(`Ollama-fout (${res.status}). Model '${model}' beschikbaar?`);
@@ -1410,7 +1425,7 @@ const callAi = async (prompt) => {
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-      body: JSON.stringify({ model: process.env.RN_AI_MODEL || "claude-3-5-haiku-latest", max_tokens: 500, messages: [{ role: "user", content: prompt }] })
+      body: JSON.stringify({ model: process.env.RN_AI_MODEL || "claude-3-5-haiku-latest", max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] })
     });
     if (!res.ok) throw new Error(`Anthropic-fout (${res.status}). ${(await res.text().catch(() => "")).slice(0, 150)}`);
     const data = await res.json();
@@ -1421,7 +1436,7 @@ const callAi = async (prompt) => {
   const res = await fetch(`${base}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "content-type": "application/json" },
-    body: JSON.stringify({ model: process.env.RN_AI_MODEL || "gpt-4o-mini", max_tokens: 500, messages: [{ role: "user", content: prompt }] })
+    body: JSON.stringify({ model: process.env.RN_AI_MODEL || "gpt-4o-mini", max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] })
   });
   if (!res.ok) throw new Error(`OpenAI-fout (${res.status}). ${(await res.text().catch(() => "")).slice(0, 150)}`);
   const data = await res.json();
@@ -1488,6 +1503,144 @@ app.post("/api/notebook/:owner/:repo/diagnose", async (req, res) => {
     const diagnosis = { at: new Date().toISOString(), provider: result.provider, model: result.model, advice: result.text };
     const updated = await patchRepo(repo, { lastDiagnosis: diagnosis });
     res.json({ diagnosis, repo: updated });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// --- AI-autofix: de AI stelt commando's voor, de gebruiker keurt ze één
+// voor één goed in de UI, daarna probeert de UI install/start opnieuw.
+// /plan voert niets uit; /run voert enkel het ene commando uit dat de
+// gebruiker net aanklikte (zelfde vertrouwen als de terminal-lade). ---
+const AUTOFIX_TIMEOUT_MS = 10 * 60 * 1000;
+const AUTOFIX_MAX_OUTPUT = 20000;
+const autofixBusy = new Set();
+
+app.post("/api/notebook/:owner/:repo/autofix/plan", async (req, res) => {
+  try {
+    const store = await readStore();
+    const repo = findRepo(store, req.params.owner, req.params.repo);
+    if (!repo) return res.status(404).json({ error: "Repository is not saved yet." });
+    const target = cloneTarget(repo);
+    if (!(await fileExists(target))) return res.status(404).json({ error: "Kloon de repo eerst." });
+
+    const round = Math.min(Math.max(Number(req.body?.round) || 1, 1), AUTOFIX_MAX_ROUNDS);
+    const history = (Array.isArray(req.body?.history) ? req.body.history : []).slice(-12).map((item) => ({
+      command: String(item?.command || "").slice(0, 1000),
+      ok: Boolean(item?.ok),
+      skipped: Boolean(item?.skipped),
+      code: Number.isFinite(item?.code) ? item.code : null,
+      output: String(item?.output || "").slice(-1000)
+    }));
+    const log = (await tailLog(repo)).slice(-4000);
+    if (!log.trim() && !repo.lastError) return res.status(400).json({ error: "Geen fout of runlog om te fixen." });
+
+    let commands = null;
+    try {
+      commands = await detectRuntime(target);
+    } catch {}
+
+    const result = await callAi(buildAutofixPrompt({ repo, commands, log, round, history }), { json: true, maxTokens: 900 });
+    if (!result.available) return res.status(503).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
+    const fallbackRetry = repo.lastError?.op === "install" ? "install" : "start";
+    const plan = {
+      ...parseAutofixPlan(result.text, fallbackRetry),
+      at: new Date().toISOString(),
+      round,
+      provider: result.provider,
+      model: result.model
+    };
+    const updated = await patchRepo(repo, { lastAutofix: plan });
+    res.json({ plan, repo: updated });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+const autofixShell = (command) =>
+  process.platform === "win32"
+    ? { cmd: "powershell.exe", args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command] }
+    : { cmd: "/bin/sh", args: ["-c", command] };
+
+const killTree = (child) => {
+  if (process.platform === "win32" && child.pid) {
+    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }).on("error", () => {});
+  } else {
+    child.kill("SIGTERM");
+  }
+};
+
+const runAutofixCommand = (repo, target, command) =>
+  new Promise((resolve) => {
+    const shell = autofixShell(command);
+    let output = "";
+    let timedOut = false;
+    const collect = (chunk) => {
+      const text = chunk.toString();
+      output = (output + text).slice(-AUTOFIX_MAX_OUTPUT);
+      appendLog(repo, text).catch(() => {});
+    };
+    let child;
+    try {
+      child = spawn(shell.cmd, shell.args, {
+        cwd: target,
+        shell: false,
+        windowsHide: true,
+        // npm audit/fund/update-check doen netwerkcalls die hier minutenlang
+        // konden hangen na een geslaagde install; voor een fix zijn ze nutteloos.
+        env: {
+          ...childEnv(),
+          GIT_TERMINAL_PROMPT: "0",
+          npm_config_audit: "false",
+          npm_config_fund: "false",
+          npm_config_update_notifier: "false"
+        }
+      });
+    } catch (error) {
+      resolve({ ok: false, code: null, output: error.message });
+      return;
+    }
+    child.stdin.end();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+    }, AUTOFIX_TIMEOUT_MS);
+    child.stdout.on("data", collect);
+    child.stderr.on("data", collect);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ ok: false, code: null, output: `${output}\n${error.message}`.trim() });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) output += "\n[autofix] gestopt na 10 minuten.";
+      resolve({ ok: code === 0 && !timedOut, code, output });
+    });
+  });
+
+app.post("/api/notebook/:owner/:repo/autofix/run", async (req, res) => {
+  let repo;
+  try {
+    const store = await readStore();
+    repo = findRepo(store, req.params.owner, req.params.repo);
+    if (!repo) return res.status(404).json({ error: "Repository is not saved yet." });
+    const target = cloneTarget(repo);
+    if (!(await fileExists(target))) return res.status(404).json({ error: "Kloon de repo eerst." });
+    const command = typeof req.body?.command === "string" ? req.body.command.trim() : "";
+    const invalid = validateCommand(command);
+    if (invalid) return res.status(400).json({ error: invalid });
+    if (running.has(repo.id)) return res.status(409).json({ error: "De app van deze repo draait nog — stop hem eerst (Windows vergrendelt anders bestanden)." });
+    if (autofixBusy.has(repo.id)) return res.status(409).json({ error: "Er loopt al een fix-commando voor deze repo." });
+
+    autofixBusy.add(repo.id);
+    try {
+      await appendLog(repo, `\n\n$ [AI-fix] ${command}\n`);
+      const result = await runAutofixCommand(repo, target, command);
+      await appendLog(repo, `\n[AI-fix ${result.ok ? "ok" : `mislukt, code ${result.code ?? "?"}`}]\n`);
+      res.json({ command, ...result, output: result.output.slice(-4000) });
+    } finally {
+      autofixBusy.delete(repo.id);
+    }
   } catch (error) {
     res.status(400).json({ error: error.message });
   }

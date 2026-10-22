@@ -45,6 +45,7 @@ import {
 import { bulkSave, bulkVerdictStatus, checkUpdates, clearTerminal, cloneRepo, deleteClone, diagnoseRepo, dockerStart, dockerStatus, dockerStop, harvest, importNotebook, importStars, installRepo, loadConfig, loadDuplicates, loadEnv, loadGraph, loadLog, loadMcpStatus, loadNotebook, loadRuntime, loadSuggestions, loadTerminal, loadTrending, openLocalRepo, pullRepo, refreshRepo, removeRepo, repoSize, repoVerdict, saveEnv, saveRepo, sendTerminalInput, setRepoMeta, startBulkVerdicts, startContainer, startRepo, startTerminal, stopRepo, stopTerminal } from "./api";
 import { GraphView, RelatedPanel } from "./graph-view.jsx";
 import { QuickstartView } from "./quickstart.jsx";
+import { AutofixPanel } from "./autofix.jsx";
 import { fileSize, languageColor, letters, repoLetter, shortDate, shortNumber } from "./format";
 import "./styles.css";
 
@@ -1621,6 +1622,13 @@ function RuntimePanel({ onRepoUpdate, repo }) {
             {t("Laatste fout ({0}, {1}): {2}", [repo.lastError.op, shortDate(repo.lastError.at), repo.lastError.message])}
           </div>
         )}
+        <AutofixPanel
+          canStart={Boolean(start)}
+          onRepoUpdate={onRepoUpdate}
+          onRuntime={setRuntime}
+          repo={repo}
+          runtimeRunning={Boolean(runtime?.running)}
+        />
         {repo.lastDiagnosis && (
           <div className="diagnose-block">
             <div className="diagnose-head">
