@@ -1422,14 +1422,27 @@ const callAi = async (prompt, opts = {}) => {
   }
 
   if (ai.provider === "anthropic") {
+    // Huidige modellen denken altijd (adaptive): effort laag houden voor
+    // korte antwoorden, en ruimte laten zodat het denken het antwoord niet
+    // afkapt. Het eerste content-blok is dan een thinking-blok, dus het
+    // tekstblok expliciet zoeken.
+    const model = process.env.RN_AI_MODEL || "claude-opus-5-5";
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-      body: JSON.stringify({ model: process.env.RN_AI_MODEL || "claude-3-5-haiku-latest", max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] })
+      body: JSON.stringify({
+        model,
+        max_tokens: Math.max(maxTokens, 4000),
+        output_config: { effort: "low" },
+        messages: [{ role: "user", content: prompt }]
+      }),
+      signal: AbortSignal.timeout(120000)
     });
     if (!res.ok) throw new Error(`Anthropic-fout (${res.status}). ${(await res.text().catch(() => "")).slice(0, 150)}`);
     const data = await res.json();
-    return { available: true, provider: "anthropic", model: process.env.RN_AI_MODEL || "claude-3-5-haiku-latest", text: (data.content?.[0]?.text || "").trim() };
+    if (data.stop_reason === "refusal") throw new Error("Anthropic weigerde dit verzoek.");
+    const text = (data.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
+    return { available: true, provider: "anthropic", model, text: text.trim() };
   }
 
   const base = (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
