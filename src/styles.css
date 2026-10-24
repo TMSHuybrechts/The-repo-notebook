@@ -2958,3 +2958,163 @@ button:disabled {
   border-radius: 4px;
   padding: 1px 5px;
 }
+
+/* --- AI-keuzemenu --- */
+.ai-chip {
+  background: rgba(163, 113, 247, 0.1);
+  border-color: rgba(163, 113, 247, 0.35);
+  color: #ddcbff;
+  margin-left: 6px;
+}
+
+.ai-chip > span {
+  background: #a371f7;
+  box-shadow: 0 0 8px rgba(163, 113, 247, 0.65);
+}
+
+.ai-modal {
+  display: grid;
+  gap: 14px;
+  max-width: 560px;
+}
+
+.ai-providers {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.ai-provider {
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  cursor: pointer;
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  transition: border-color 150ms ease, background 150ms ease;
+}
+
+.ai-provider input {
+  height: 0;
+  opacity: 0;
+  position: absolute;
+  width: 0;
+}
+
+.ai-provider strong {
+  color: #e6edf3;
+  font-size: 13px;
+}
+
+.ai-provider span {
+  color: #8b949e;
+  font-size: 11.5px;
+}
+
+.ai-provider:hover {
+  border-color: rgba(163, 113, 247, 0.5);
+}
+
+.ai-provider:focus-within {
+  outline: 2px solid #a371f7;
+  outline-offset: 2px;
+}
+
+.ai-provider.on {
+  background: rgba(163, 113, 247, 0.12);
+  border-color: #a371f7;
+}
+
+.ai-provider.disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.ai-models {
+  display: grid;
+  gap: 8px;
+}
+
+.ai-models select,
+.ai-models input {
+  background: #060a11;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  color: #e6edf3;
+  font-family: "Cascadia Code", "Fira Code", Consolas, monospace;
+  font-size: 12px;
+  padding: 7px 9px;
+  width: 100%;
+}
+
+.ai-fallback {
+  align-items: flex-start;
+  color: #c9d1d9;
+  display: flex;
+  font-size: 12.5px;
+  gap: 8px;
+}
+
+.ai-fallback input {
+  margin-top: 3px;
+}
+
+.ai-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ai-actions button {
+  align-items: center;
+  display: inline-flex;
+  gap: 6px;
+}
+
+.ai-save {
+  background: rgba(163, 113, 247, 0.22);
+  border-color: rgba(163, 113, 247, 0.6);
+  color: #ede3ff;
+}
+
+.ai-active {
+  align-items: center;
+  color: #8b949e;
+  display: inline-flex;
+  font-size: 12px;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.ai-test {
+  align-items: center;
+  border-radius: 7px;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.ai-test.good {
+  background: rgba(79, 209, 165, 0.08);
+  color: #9be9c8;
+}
+
+.ai-test.bad {
+  background: rgba(248, 81, 73, 0.08);
+  color: #ffb3ad;
+}
+
+.ai-test-fallback {
+  color: #d9b98a;
+  flex-basis: 100%;
+  font-size: 11.5px;
+}
+
+@media (max-width: 560px) {
+  .ai-providers {
+    grid-template-columns: 1fr;
+  }
+}

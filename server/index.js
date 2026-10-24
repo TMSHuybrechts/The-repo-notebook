@@ -1376,84 +1376,182 @@ const ollamaModels = async () => {
   }
 };
 
-const resolveAi = async () => {
-  const forced = (process.env.RN_AI_PROVIDER || "").toLowerCase();
-  const hasAnthropic = Boolean(process.env.ANTHROPIC_API_KEY);
-  const hasOpenai = Boolean(process.env.OPENAI_API_KEY);
-  if (forced === "anthropic") return { provider: "anthropic", available: hasAnthropic };
-  if (forced === "openai") return { provider: "openai", available: hasOpenai };
-  if (forced === "ollama") {
-    const models = await ollamaModels();
-    return { provider: "ollama", available: Array.isArray(models) && models.length > 0, models: models || [] };
+// --- AI-keuzemenu: provider + model per provider + doorval, bewaard in de
+// datamap zodat het een app-instelling is i.p.v. omgevingsvariabelen.
+// Volgorde van voorrang: instelling in de app > RN_<PROVIDER>_MODEL >
+// RN_AI_PROVIDER/RN_AI_MODEL (oud) > ingebouwde standaard. ---
+const AI_PROVIDERS = ["ollama", "anthropic", "openai"];
+const AI_DEFAULT_MODELS = { anthropic: "claude-opus-5-5", openai: "gpt-4o-mini" };
+const aiSettingsPath = path.join(dataDir, "ai-settings.json");
+const AI_SETTINGS_DEFAULT = { provider: "auto", fallback: true, models: { ollama: "", anthropic: "", openai: "" } };
+
+const readAiSettings = async () => {
+  try {
+    const raw = JSON.parse(await fs.readFile(aiSettingsPath, "utf8"));
+    return {
+      provider: ["auto", ...AI_PROVIDERS].includes(raw.provider) ? raw.provider : "auto",
+      fallback: raw.fallback !== false,
+      models: Object.fromEntries(AI_PROVIDERS.map((p) => [p, typeof raw.models?.[p] === "string" ? raw.models[p] : ""]))
+    };
+  } catch {
+    return structuredClone(AI_SETTINGS_DEFAULT);
   }
-  // auto: prefer a running local Ollama (free), then a configured key
-  const models = await ollamaModels();
-  if (Array.isArray(models) && models.length) return { provider: "ollama", available: true, models };
-  if (hasAnthropic) return { provider: "anthropic", available: true };
-  if (hasOpenai) return { provider: "openai", available: true };
-  return { provider: "ollama", available: false, models: [] };
 };
 
-// opts.json vraagt Ollama om gegarandeerd geldige JSON (format: "json");
-// opts.maxTokens geeft de cloud-providers ruimte voor langere antwoorden.
-const callAi = async (prompt, opts = {}) => {
-  const ai = await resolveAi();
-  if (!ai.available) return { available: false, provider: ai.provider };
-  const maxTokens = opts.maxTokens || 500;
+const writeAiSettings = async (input) => {
+  const provider = ["auto", ...AI_PROVIDERS].includes(input?.provider) ? input.provider : "auto";
+  const models = Object.fromEntries(
+    AI_PROVIDERS.map((p) => {
+      const value = String(input?.models?.[p] ?? "").trim();
+      if (value.length > 200 || /[\s"'`<>]/.test(value)) throw new Error(`Ongeldige modelnaam voor ${p}.`);
+      return [p, value];
+    })
+  );
+  const settings = { provider, fallback: input?.fallback !== false, models };
+  await fs.mkdir(dataDir, { recursive: true });
+  const tmp = `${aiSettingsPath}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(settings, null, 2));
+  await fs.rename(tmp, aiSettingsPath);
+  return settings;
+};
 
-  if (ai.provider === "ollama") {
-    // Prefer a genuinely local model over any ":cloud" entry (those can bill).
-    const model = process.env.RN_AI_MODEL || (ai.models || []).find((m) => !/:cloud$/i.test(m)) || ai.models?.[0] || "llama3.2";
-    const res = await fetch(`${ollamaHost()}/api/chat`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model,
-        stream: false,
-        ...(opts.json ? { format: "json" } : {}),
-        options: { temperature: opts.json ? 0.2 : 0.4 },
-        messages: [{ role: "user", content: prompt }]
-      }),
-      signal: AbortSignal.timeout(120000)
-    });
-    if (!res.ok) throw new Error(`Ollama-fout (${res.status}). Model '${model}' beschikbaar?`);
-    const data = await res.json();
-    return { available: true, provider: "ollama", model, text: (data.message?.content || "").trim() };
+const resolveAi = async () => {
+  const [first] = await aiCandidates();
+  if (first) return { provider: first.provider, available: true, models: first.models || [] };
+  const settings = await readAiSettings();
+  return { provider: settings.provider === "auto" ? "ollama" : settings.provider, available: false, models: [] };
+};
+
+// Model per provider: RN_OLLAMA_MODEL / RN_ANTHROPIC_MODEL / RN_OPENAI_MODEL.
+// RN_AI_MODEL geldt enkel nog voor een geforceerde provider (RN_AI_PROVIDER),
+// anders zou een doorval een Ollama-modelnaam naar OpenAI sturen.
+const modelFor = (provider, settings) => {
+  if (settings?.models?.[provider]) return settings.models[provider];
+  const specific = process.env[`RN_${provider.toUpperCase()}_MODEL`];
+  if (specific) return specific;
+  const forced = (process.env.RN_AI_PROVIDER || "").toLowerCase();
+  return forced === provider ? process.env.RN_AI_MODEL || "" : "";
+};
+
+const PAID_PROVIDERS = new Set(["anthropic", "openai"]);
+
+// Beide API's sturen {error: {message}} terug; toon enkel die zin.
+const apiErrorText = async (res) => {
+  const raw = await res.text().catch(() => "");
+  try {
+    return String(JSON.parse(raw).error?.message || raw).slice(0, 160);
+  } catch {
+    return raw.slice(0, 160);
   }
+};
 
-  if (ai.provider === "anthropic") {
-    // Huidige modellen denken altijd (adaptive): effort laag houden voor
-    // korte antwoorden, en ruimte laten zodat het denken het antwoord niet
-    // afkapt. Het eerste content-blok is dan een thinking-blok, dus het
-    // tekstblok expliciet zoeken.
-    const model = process.env.RN_AI_MODEL || "claude-opus-5-5";
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-      body: JSON.stringify({
-        model,
-        max_tokens: Math.max(maxTokens, 4000),
-        output_config: { effort: "low" },
-        messages: [{ role: "user", content: prompt }]
-      }),
-      signal: AbortSignal.timeout(120000)
-    });
-    if (!res.ok) throw new Error(`Anthropic-fout (${res.status}). ${(await res.text().catch(() => "")).slice(0, 150)}`);
-    const data = await res.json();
-    if (data.stop_reason === "refusal") throw new Error("Anthropic weigerde dit verzoek.");
-    const text = (data.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
-    return { available: true, provider: "anthropic", model, text: text.trim() };
-  }
+const askOllama = async (prompt, opts, models, settings) => {
+  // Prefer a genuinely local model over any ":cloud" entry (those can bill).
+  const model = modelFor("ollama", settings) || models.find((m) => !/:cloud$/i.test(m)) || models[0] || "llama3.2";
+  const res = await fetch(`${ollamaHost()}/api/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      stream: false,
+      ...(opts.json ? { format: "json" } : {}),
+      options: { temperature: opts.json ? 0.2 : 0.4 },
+      messages: [{ role: "user", content: prompt }]
+    }),
+    signal: AbortSignal.timeout(180000)
+  });
+  if (!res.ok) throw new Error(`Ollama-fout (${res.status}). Model '${model}' beschikbaar?`);
+  const data = await res.json();
+  return { model, text: (data.message?.content || "").trim() };
+};
 
+const askAnthropic = async (prompt, opts, settings) => {
+  // Huidige modellen denken altijd (adaptive): effort laag houden voor korte
+  // antwoorden, en ruimte laten zodat het denken het antwoord niet afkapt.
+  // Het eerste content-blok is dan een thinking-blok, dus tekstblokken zoeken.
+  const model = modelFor("anthropic", settings) || AI_DEFAULT_MODELS.anthropic;
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      max_tokens: Math.max(opts.maxTokens, 4000),
+      output_config: { effort: "low" },
+      messages: [{ role: "user", content: prompt }]
+    }),
+    signal: AbortSignal.timeout(120000)
+  });
+  if (!res.ok) throw new Error(`Anthropic-fout (${res.status}): ${await apiErrorText(res)}`);
+  const data = await res.json();
+  if (data.stop_reason === "refusal") throw new Error("Anthropic weigerde dit verzoek.");
+  const text = (data.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
+  return { model, text: text.trim() };
+};
+
+const askOpenai = async (prompt, opts, settings) => {
+  const model = modelFor("openai", settings) || AI_DEFAULT_MODELS.openai;
   const base = (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
   const res = await fetch(`${base}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "content-type": "application/json" },
-    body: JSON.stringify({ model: process.env.RN_AI_MODEL || "gpt-4o-mini", max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] })
+    body: JSON.stringify({
+      model,
+      max_tokens: opts.maxTokens,
+      ...(opts.json ? { response_format: { type: "json_object" } } : {}),
+      messages: [{ role: "user", content: prompt }]
+    }),
+    signal: AbortSignal.timeout(120000)
   });
-  if (!res.ok) throw new Error(`OpenAI-fout (${res.status}). ${(await res.text().catch(() => "")).slice(0, 150)}`);
+  if (!res.ok) throw new Error(`OpenAI-fout (${res.status}): ${await apiErrorText(res)}`);
   const data = await res.json();
-  return { available: true, provider: "openai", model: process.env.RN_AI_MODEL || "gpt-4o-mini", text: (data.choices?.[0]?.message?.content || "").trim() };
+  return { model, text: (data.choices?.[0]?.message?.content || "").trim() };
+};
+
+// Alle bruikbare providers in voorkeursvolgorde. "auto" = lokale Ollama
+// (gratis), dan Anthropic, dan OpenAI. Een gekozen provider komt eerst; met
+// doorval aan volgen de andere als reserve, anders staat hij alleen.
+const aiCandidates = async () => {
+  const settings = await readAiSettings();
+  const envForced = (process.env.RN_AI_PROVIDER || "").toLowerCase();
+  const chosen = settings.provider !== "auto" ? settings.provider : AI_PROVIDERS.includes(envForced) ? envForced : "";
+  const order = chosen ? [chosen, ...(settings.fallback ? AI_PROVIDERS.filter((p) => p !== chosen) : [])] : AI_PROVIDERS;
+  const list = [];
+  for (const provider of order) {
+    if (provider === "ollama") {
+      const models = await ollamaModels();
+      if (Array.isArray(models) && models.length) list.push({ provider, models, settings });
+    } else if (provider === "anthropic" && process.env.ANTHROPIC_API_KEY) {
+      list.push({ provider, settings });
+    } else if (provider === "openai" && process.env.OPENAI_API_KEY) {
+      list.push({ provider, settings });
+    }
+  }
+  return list;
+};
+
+// opts.json vraagt geldige JSON; opts.maxTokens geeft ruimte voor langere
+// antwoorden; opts.freeOnly laat enkel Ollama toe (bulk mag niet stilletjes
+// betalen). Faalt een provider (krediet op, model weg, netwerk), dan probeert
+// callAi de volgende en meldt via fallbackFrom welke er faalden.
+const callAi = async (prompt, opts = {}) => {
+  const request = { json: Boolean(opts.json), maxTokens: opts.maxTokens || 500 };
+  const candidates = (await aiCandidates()).filter((item) => !opts.freeOnly || !PAID_PROVIDERS.has(item.provider));
+  if (!candidates.length) return { available: false, provider: "ollama" };
+  const failures = [];
+  for (const candidate of candidates) {
+    try {
+      const answer =
+        candidate.provider === "ollama"
+          ? await askOllama(prompt, request, candidate.models, candidate.settings)
+          : candidate.provider === "anthropic"
+            ? await askAnthropic(prompt, request, candidate.settings)
+            : await askOpenai(prompt, request, candidate.settings);
+      return { available: true, provider: candidate.provider, ...answer, fallbackFrom: failures };
+    } catch (error) {
+      failures.push({ provider: candidate.provider, error: error.message });
+    }
+  }
+  throw new Error(`Geen enkele AI lukte — ${failures.map((item) => `${item.provider}: ${item.error}`).join(" | ")}`);
 };
 
 // --- Fouten-logboek: alle repos met een blijvende lastError, nieuwste eerst ---
@@ -1677,6 +1775,46 @@ app.get("/api/config", async (_req, res) => {
   }
   const ai = aiStatusCache.value;
   res.json({ ai: ai.available, aiProvider: ai.provider, token: Boolean(process.env.GITHUB_TOKEN) });
+});
+
+// --- AI-keuzemenu: huidige instelling + wat er kan (lokale Ollama-modellen,
+// welke API-keys er zijn — enkel ja/nee, nooit de key zelf). ---
+app.get("/api/ai-settings", async (_req, res) => {
+  try {
+    const [settings, models] = await Promise.all([readAiSettings(), ollamaModels()]);
+    res.json({
+      settings,
+      defaults: AI_DEFAULT_MODELS,
+      ollama: { running: Array.isArray(models), models: (models || []).filter((m) => !/:cloud$/i.test(m)).sort() },
+      keys: { anthropic: Boolean(process.env.ANTHROPIC_API_KEY), openai: Boolean(process.env.OPENAI_API_KEY) },
+      active: await resolveAi().then((ai) => ({ provider: ai.provider, available: ai.available }))
+    });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+app.post("/api/ai-settings", async (req, res) => {
+  try {
+    const settings = await writeAiSettings(req.body || {});
+    aiStatusCache = { at: 0, value: null };
+    res.json({ settings, active: await resolveAi().then((ai) => ({ provider: ai.provider, available: ai.available })) });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// --- Test de gekozen AI met één kort vraagje, zodat je meteen ziet of de
+// key/het model werkt (en welke provider effectief antwoordde). ---
+app.post("/api/ai-settings/test", async (_req, res) => {
+  try {
+    const started = Date.now();
+    const result = await callAi('Antwoord met exact het woord "ok".', { maxTokens: 20 });
+    if (!result.available) return res.status(503).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
+    res.json({ provider: result.provider, model: result.model, reply: result.text.slice(0, 80), ms: Date.now() - started, fallbackFrom: result.fallbackFrom });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
 });
 
 // --- Bulk add: paste any text (e.g. an Instagram caption) and save every
@@ -2183,7 +2321,8 @@ app.post("/api/verdicts/bulk", async (req, res) => {
     if (!ai.available) return res.status(400).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
     // Bulk = tientallen calls. Standaard enkel via de gratis lokale Ollama;
     // een betalende key gebruiken moet een bewuste keuze zijn (force: true).
-    if (ai.provider !== "ollama" && !req.body?.force) {
+    const force = Boolean(req.body?.force);
+    if (ai.provider !== "ollama" && !force) {
       return res.status(400).json({ error: `Bulk zou nu via ${ai.provider} lopen (betalend). Start Ollama voor gratis lokale oordelen, of forceer bewust.`, needsForce: true });
     }
 
@@ -2193,7 +2332,7 @@ app.post("/api/verdicts/bulk", async (req, res) => {
       for (const repo of missing) {
         bulkVerdict.current = repo.fullName;
         try {
-          const result = await callAi(buildVerdictPrompt(repo, req.locale));
+          const result = await callAi(buildVerdictPrompt(repo, req.locale), { freeOnly: !force });
           if (!result.available) throw new Error("AI-provider weggevallen");
           await patchRepo(repo, { aiVerdict: result.text, aiVerdictAt: new Date().toISOString(), aiProvider: result.provider, aiVerdictLanguage: req.locale });
           consecutiveErrors = 0;

@@ -201,3 +201,14 @@ export const autofixRun = (repo, command) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ command })
   }).then(json);
+
+export const loadAiSettings = () => fetch("/api/ai-settings").then(json);
+
+export const saveAiSettings = (settings) =>
+  fetch("/api/ai-settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(settings)
+  }).then(json);
+
+export const testAiSettings = () => fetch("/api/ai-settings/test", { method: "POST" }).then(json);

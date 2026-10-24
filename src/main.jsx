@@ -46,6 +46,7 @@ import { bulkSave, bulkVerdictStatus, checkUpdates, clearTerminal, cloneRepo, de
 import { GraphView, RelatedPanel } from "./graph-view.jsx";
 import { QuickstartView } from "./quickstart.jsx";
 import { AutofixPanel } from "./autofix.jsx";
+import { AiSettingsDialog } from "./ai-settings.jsx";
 import { fileSize, languageColor, letters, repoLetter, shortDate, shortNumber } from "./format";
 import "./styles.css";
 
@@ -203,6 +204,7 @@ function App() {
   const [config, setConfig] = useState({ ai: false, token: false });
   const [addOpen, setAddOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
   const [view, setView] = useState("list");
   const [graph, setGraph] = useState(null);
   const [graphLoading, setGraphLoading] = useState(false);
@@ -456,7 +458,7 @@ function App() {
 
   return (
     <main className="app">
-      <TopBar busy={busy} error={t(error)} notice={t(notice)} openAdd={() => setAddOpen(true)} openMcp={() => setMcpOpen(true)} query={query} setQuery={setQuery} save={save} setUrl={setUrl} url={url} />
+      <TopBar busy={busy} error={t(error)} notice={t(notice)} openAdd={() => setAddOpen(true)} openMcp={() => setMcpOpen(true)} openAi={() => setAiOpen(true)} query={query} setQuery={setQuery} save={save} setUrl={setUrl} url={url} />
       <TrendingTicker busy={busy} error={trendingError} onSave={saveTrending} repos={trending} />
       <div className="viewbar">
         <div className="viewbar-tools">
@@ -553,6 +555,7 @@ function App() {
         />
       )}
       {mcpOpen && <McpDialog onClose={() => setMcpOpen(false)} />}
+      {aiOpen && <AiSettingsDialog onClose={() => setAiOpen(false)} />}
     </main>
   );
 }
@@ -561,7 +564,7 @@ function looksLikeRepoUrl(text) {
   return /github\.com[/:][^/\s]+\/[^/\s]+/i.test(text || "");
 }
 
-function TopBar({ busy, error, notice, openAdd, openMcp, query, save, setQuery, setUrl, url }) {
+function TopBar({ busy, error, notice, openAdd, openAi, openMcp, query, save, setQuery, setUrl, url }) {
   const autoPasteFromClipboard = async () => {
     if (url.trim()) return; // niet overschrijven wat er al staat
     try {
@@ -586,6 +589,9 @@ function TopBar({ busy, error, notice, openAdd, openMcp, query, save, setQuery, 
         <LanguageSwitcher />
         <button className="mcp-chip" onClick={openMcp} title={t("MCP-server: koppel Claude Code, Codex of een andere agent")} type="button">
           <span /> MCP
+        </button>
+        <button className="mcp-chip ai-chip" onClick={openAi} title={t("Kies welke AI de app gebruikt (Ollama, Anthropic, OpenAI)")} type="button">
+          <span /> AI
         </button>
       </div>
       <form className="save-form" onSubmit={save}>
