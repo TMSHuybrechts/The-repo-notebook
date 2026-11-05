@@ -268,6 +268,68 @@ button:disabled {
   padding: 0;
 }
 
+.stats-menu {
+  position: relative;
+}
+
+.stats-menu summary {
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: #d7dee8;
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 12.5px;
+  gap: 4px;
+  list-style: none;
+  padding: 5px 8px;
+  white-space: nowrap;
+}
+
+.stats-menu summary::-webkit-details-marker {
+  display: none;
+}
+
+.stats-menu[open] summary,
+.stats-menu summary:hover {
+  border-color: #4fd1a5;
+}
+
+.stats-pop {
+  background: #0b111a;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  display: grid;
+  gap: 2px;
+  left: 0;
+  min-width: 190px;
+  padding: 6px;
+  position: absolute;
+  top: calc(100% + 6px);
+  z-index: 20;
+}
+
+.list-head .stats-pop button {
+  align-items: center;
+  border-radius: 6px;
+  color: #d7dee8;
+  display: flex;
+  font-size: 12.5px;
+  justify-content: space-between;
+  padding: 6px 8px;
+  text-align: left;
+}
+
+.list-head .stats-pop button:hover,
+.list-head .stats-pop button.active {
+  background: rgba(79, 209, 165, 0.14);
+}
+
+.list-head .stats-pop button b {
+  color: #4fd1a5;
+}
+
 .repo-list {
   height: calc(100vh - 193px);
   overflow: auto;

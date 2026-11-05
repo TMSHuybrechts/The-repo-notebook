@@ -198,6 +198,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [catFilter, setCatFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [cloneFilter, setCloneFilter] = useState("");
   const [cloneFor, setCloneFor] = useState(null);
   const [trending, setTrending] = useState([]);
   const [trendingError, setTrendingError] = useState("");
@@ -354,9 +355,10 @@ function App() {
           (!letter || repoLetter(repo) === letter) &&
           (!catFilter || (repo.category || "") === catFilter) &&
           (!statusFilter || (repo.status || "") === statusFilter) &&
+          (!cloneFilter || (cloneFilter === "cloned") === Boolean(repo.localPath)) &&
           (!query.trim() || repoText(repo).includes(query.trim().toLowerCase()))
       ),
-    [repos, letter, catFilter, statusFilter, query]
+    [repos, letter, catFilter, statusFilter, cloneFilter, query]
   );
 
   const selected = repos.find((repo) => repo.id === selectedId) || filtered[0] || repos[0];
@@ -513,11 +515,16 @@ function App() {
         <NotebookList
           categories={categories}
           catFilter={catFilter}
+          cloneFilter={cloneFilter}
           filtered={filtered}
+          letter={letter}
+          query={query}
           repos={repos}
           selected={selected}
           setCatFilter={setCatFilter}
+          setCloneFilter={setCloneFilter}
           setLetter={setLetter}
+          setQuery={setQuery}
           setSelectedId={setSelectedId}
           setStatusFilter={setStatusFilter}
           statusFilter={statusFilter}
@@ -890,19 +897,55 @@ function LetterRail({ groups, letter, setLetter }) {
   );
 }
 
-function NotebookList({ categories, catFilter, filtered, repos, selected, setCatFilter, setLetter, setSelectedId, setStatusFilter, statusFilter }) {
+function RepoStatsMenu({ cloneFilter, repos, setCloneFilter }) {
+  const cloned = repos.filter((repo) => repo.localPath).length;
+  const rows = [
+    { key: "", label: "Totaal", count: repos.length },
+    { key: "cloned", label: "Gekloond", count: cloned },
+    { key: "notcloned", label: "Niet gekloond", count: repos.length - cloned }
+  ];
+  return (
+    <details className="stats-menu">
+      <summary title="Aantal repo's en hoeveel gekloond">
+        {repos.length} · <HardDriveDownload size={13} /> {cloned} <ChevronDown size={13} />
+      </summary>
+      <div className="stats-pop">
+        {rows.map((row) => (
+          <button className={cloneFilter === row.key ? "active" : ""} key={row.key || "all"} onClick={() => setCloneFilter(row.key)} type="button">
+            <span>{row.label}</span>
+            <b>{row.count}</b>
+          </button>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function NotebookList({ categories, catFilter, cloneFilter, filtered, letter, query, repos, selected, setCatFilter, setCloneFilter, setLetter, setQuery, setSelectedId, setStatusFilter, statusFilter }) {
   const grouped = filtered.reduce((map, repo) => {
     const key = repoLetter(repo);
     return { ...map, [key]: [...(map[key] || []), repo] };
   }, {});
-  const activeFilters = catFilter || statusFilter;
+  const searchText = query.trim();
+  const activeHints = [
+    letter && `letter ${letter}`,
+    searchText && `zoekterm "${searchText}"`,
+    catFilter && `categorie ${catFilter}`,
+    statusFilter && `status ${STATUS[statusFilter]?.label || statusFilter}`,
+    cloneFilter && (cloneFilter === "cloned" ? "gekloond" : "niet gekloond")
+  ].filter(Boolean);
+  const activeFilters = activeHints.length > 0;
 
   return (
     <aside className="notebook">
       <div className="list-head">
-        <span>{filtered.length === repos.length ? `${repos.length} repositories` : `${filtered.length} / ${repos.length}`}</span>
+        <span title={activeFilters ? `Gefilterd op: ${activeHints.join(", ")}` : undefined}>
+          {activeFilters ? `${filtered.length} van ${repos.length}` : `${repos.length} repositories`}
+          {activeFilters && <small style={{ display: "block", opacity: 0.7 }}>{activeHints.join(" · ")}</small>}
+        </span>
+        <RepoStatsMenu cloneFilter={cloneFilter} repos={repos} setCloneFilter={setCloneFilter} />
         {activeFilters && (
-          <button onClick={() => { setCatFilter(""); setStatusFilter(""); setLetter(""); }}>{t("Wis filters")}{" "}<X size={13} />
+          <button onClick={() => { setCatFilter(""); setStatusFilter(""); setLetter(""); setQuery(""); setCloneFilter(""); }}>{t("Wis filters")}{" "}<X size={13} />
           </button>
         )}
       </div>
