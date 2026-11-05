@@ -57,6 +57,8 @@ const STATUS = {
   archive: { label: "Archief", color: "#8b949e" }
 };
 const STATUS_ORDER = ["todo", "installed", "keep", "archive"];
+// Moet gelijk blijven aan de .slice(0, 40) in POST /api/notebook/bulk (server/index.js).
+const BULK_CHUNK = 40;
 
 const repoText = (repo) =>
   [repo.owner, repo.name, repo.fullName, repo.description, repo.language, repo.category, repo.note, repo.readme, ...(repo.topics || [])]
@@ -653,8 +655,9 @@ function HarvestView({ onRepos, repos, setNotice }) {
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
   const [picked, setPicked] = useState(() => new Set());
+  const [progress, setProgress] = useState("");
 
-  const have = useMemo(() => new Set((repos || []).map((r) => r.id)), [repos]);
+  const have =useMemo(() => new Set((repos || []).map((r) => r.id)), [repos]);
   const candidates = result?.candidates || [];
   const freshIds = useMemo(() => candidates.filter((c) => !have.has(c.id)).map((c) => c.id), [candidates, have]);
 
@@ -685,21 +688,50 @@ function HarvestView({ onRepos, repos, setNotice }) {
     });
 
   const save = async () => {
-    const slugs = candidates.filter((c) => picked.has(c.id)).map((c) => `${c.owner}/${c.name}`);
-    if (!slugs.length || saving) return;
+    // De server haalt alleen "github.com/owner/repo"-links uit de tekst en
+    // verwerkt er maximaal BULK_CHUNK per call: dus volledige URLs, in porties.
+    const urls = candidates.filter((c) => picked.has(c.id)).map((c) => `https://github.com/${c.owner}/${c.name}`);
+    if (!urls.length || saving) return;
     setSaving(true);
     setError("");
+    const totals = { added: 0, existed: 0, failed: [] };
+    let lastRepos = null;
+    let stoppedByLimit = false;
     try {
-      const res = await bulkSave(slugs.join("\n"));
-      onRepos(res.repos);
-      setNotice(t("Oogst binnen: {0} nieuw", [res.added.length]) + (res.existed.length ? t(", {0} bestonden al", [res.existed.length]) : "") + (res.failed.length ? t(", {0} mislukt", [res.failed.length]) : "") + ".");
-      setResult(null);
-      setSource("");
-      setPicked(new Set());
+      for (let start = 0; start < urls.length && !stoppedByLimit; start += BULK_CHUNK) {
+        setProgress(`${Math.min(start, urls.length)}/${urls.length}`);
+        const res = await bulkSave(urls.slice(start, start + BULK_CHUNK).join("\n"));
+        lastRepos = res.repos;
+        totals.added += res.added.length;
+        totals.existed += res.existed.length;
+        totals.failed.push(...res.failed);
+        stoppedByLimit = res.failed.some((f) => /\((403|429)\)|rate limit/i.test(f.error || ""));
+      }
+      if (lastRepos) onRepos(lastRepos);
+      const left = urls.length - totals.added - totals.existed - totals.failed.length;
+      setNotice(
+        t("Oogst binnen: {0} nieuw", [totals.added]) +
+          (totals.existed ? t(", {0} bestonden al", [totals.existed]) : "") +
+          (totals.failed.length ? t(", {0} mislukt", [totals.failed.length]) : "") +
+          "." +
+          (stoppedByLimit ? " " + t("GitHub-limiet bereikt (geen GITHUB_TOKEN ingesteld): wacht tot het uur om is of zet een token.") : "") +
+          (left > 0 ? " " + t("{0} nog niet verwerkt: haal de lijst opnieuw op.", [left]) : "")
+      );
+      if (stoppedByLimit) {
+        // Wat al binnen is niet nog eens aanvinken: dat kost alleen extra API-calls.
+        const saved = new Set((lastRepos || []).map((r) => r.id));
+        setPicked((prev) => new Set([...prev].filter((id) => !saved.has(id))));
+      } else {
+        setResult(null);
+        setSource("");
+        setPicked(new Set());
+      }
     } catch (err) {
+      if (lastRepos) onRepos(lastRepos);
       setError(err.message || "Bewaren mislukt.");
     } finally {
       setSaving(false);
+      setProgress("");
     }
   };
 
@@ -798,7 +830,7 @@ function HarvestView({ onRepos, repos, setNotice }) {
           <div className="harvest-actions">
             <button className="primary" disabled={!picked.size || saving} onClick={save} type="button">
               {saving ? <Loader2 className="spin" size={16} /> : <Plus size={16} />}
-              {t("Bewaar geselecteerde ({0})", [picked.size])}
+              {saving && progress ? t("Bezig… {0}", [progress]) : t("Bewaar geselecteerde ({0})", [picked.size])}
             </button>
             <button className="ghost" onClick={() => { setResult(null); setSource(""); setPicked(new Set()); }} type="button">
               <X size={16} />{" "}{t("Wis")}
