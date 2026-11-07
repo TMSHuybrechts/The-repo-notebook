@@ -45,6 +45,7 @@ import {
 import { bulkSave, bulkVerdictStatus, checkUpdates, clearTerminal, cloneRepo, deleteClone, diagnoseRepo, dockerStart, dockerStatus, dockerStop, harvest, importNotebook, importStars, installRepo, loadConfig, loadDuplicates, loadEnv, loadGraph, loadLog, loadMcpStatus, loadNotebook, loadRuntime, loadSuggestions, loadTerminal, loadTrending, openLocalRepo, pullRepo, refreshRepo, removeRepo, repoSize, repoVerdict, saveEnv, saveRepo, sendTerminalInput, setRepoMeta, startBulkVerdicts, startContainer, startRepo, startTerminal, stopRepo, stopTerminal } from "./api";
 import { GraphView, RelatedPanel } from "./graph-view.jsx";
 import { QuickstartView } from "./quickstart.jsx";
+import { HistoryView } from "./history-view.jsx";
 import { AutofixPanel } from "./autofix.jsx";
 import { AiSettingsDialog } from "./ai-settings.jsx";
 import { fileSize, languageColor, letters, repoLetter, shortDate, shortNumber } from "./format";
@@ -454,6 +455,8 @@ function App() {
 
   const openFromMap = (id) => {
     setCatFilter("");
+    setCloneFilter("");
+    setQuery("");
     setStatusFilter("");
     setLetter("");
     setSelectedId(id);
@@ -488,6 +491,9 @@ function App() {
           <button className={view === "harvest" ? "active" : ""} onClick={() => setView("harvest")} type="button">
             <Globe size={15} />{" "}{t("Oogst")}
           </button>
+          <button className={view === "history" ? "active" : ""} onClick={() => setView("history")} type="button">
+            <ClipboardList size={15} /> Geschiedenis
+          </button>
         </div>
       </div>
       {view === "map" ? (
@@ -506,6 +512,10 @@ function App() {
       ) : view === "run" ? (
         <section className="workspace map-mode">
           <QuickstartView dups={dups} onOpenRepo={openFromMap} />
+        </section>
+      ) : view === "history" ? (
+        <section className="workspace map-mode">
+          <HistoryView repos={repos} onOpenRepo={openFromMap} />
         </section>
       ) : view === "harvest" ? (
         <section className="workspace map-mode">

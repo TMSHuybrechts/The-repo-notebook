@@ -20,6 +20,7 @@ as generated until you refresh them.
 ## Features
 
 **The shelf**
+- **Geschiedenis**: browse notebook additions by local day, newest first, with exact times and repository-name search. Uses existing saved dates, not clone dates; missing dates remain unknown. See [history semantics](docs/product/history.md).
 - Paste a GitHub URL (or `owner/repo`) → metadata, topics, license, stars and the README are stored locally, sorted A–Z like an old-school address book.
 - Bulk add: paste any text (a post, a newsletter) and every `github.com/owner/repo` in it is saved. Import your GitHub stars. Export/import the whole notebook as JSON.
 - Live **Top 10 now** ticker with trending repos — one click saves one to the shelf.
