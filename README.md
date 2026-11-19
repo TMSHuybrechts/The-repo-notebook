@@ -79,3 +79,5 @@ Optional environment variables:
 This app is intended for public repositories. Private repositories may require GitHub credentials for both API access and cloning. More background: [docs/product/repo-notebook.md](docs/product/repo-notebook.md) and [docs/architecture/local-app.md](docs/architecture/local-app.md).
 
 MIT © Thomas Huybrechts
+
+Snelstart herkent pnpm-projecten voor installatie én start. Op Windows moet pnpm al beschikbaar zijn. Zie [runtimekeuzes](docs/architecture/local-app.md#node-quickstart).

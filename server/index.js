@@ -1,3 +1,4 @@
+import { nodePlan } from "./node-plan.js";
 import express from "express";
 import fs from "node:fs/promises";
 import { createReadStream, readFileSync, unlinkSync, existsSync } from "node:fs";
@@ -158,6 +159,21 @@ const childEnv = () => {
 
 const commandSpec = (cmd, args) => {
   const env = childEnv();
+  if (cmd === "pnpm" && process.platform === "win32") {
+    const dirs = (process.env.PATH || "").split(path.delimiter).filter(dir => path.isAbsolute(dir));
+    for (const dir of dirs) {
+      const exe = path.join(dir, "pnpm.exe");
+      if (existsSync(exe)) return { cmd: exe, args, env };
+      const cli = ["pnpm/bin/pnpm.mjs", "pnpm/bin/pnpm.cjs", "corepack/dist/pnpm.js"]
+        .map(file => path.join(dir, "node_modules", file)).find(file => existsSync(file));
+      if (cli) {
+        const node = dirs.map(dir => path.join(dir, "node.exe")).find(file => existsSync(file));
+        if (!node) throw new Error("Node.js ontbreekt op PATH voor pnpm.");
+        return { cmd: node, args: [cli, ...args], env };
+      }
+    }
+    throw new Error("Dit project gebruikt pnpm, maar Repo Notebook vindt pnpm niet op PATH.");
+  }
   if (cmd === "npm") {
     if (process.env.npm_execpath) {
       // process.execPath kan Electron zijn; enkel dat kind heeft de vlag
@@ -392,17 +408,11 @@ const tailLog = async (repo) => {
   }
 };
 
-const detectRuntime = async (target) => {
+const detectRuntime = async (target, windows = process.platform === "win32") => {
   const pkgPath = path.join(target, "package.json");
   if (await fileExists(pkgPath)) {
     const pkg = JSON.parse(await fs.readFile(pkgPath, "utf8"));
-    const scripts = pkg.scripts || {};
-    const script = scripts.dev ? "dev" : scripts.start ? "start" : scripts.serve ? "serve" : scripts.preview ? "preview" : "";
-    return {
-      type: "Node",
-      install: { cmd: "npm", args: ["install"], label: "npm install" },
-      start: script ? { cmd: "npm", args: script === "start" ? ["start"] : ["run", script], label: script === "start" ? "npm start" : `npm run ${script}` } : null
-    };
+    return nodePlan(pkg, !pkg.packageManager && await fileExists(path.join(target, "pnpm-lock.yaml")), windows);
   }
 
   // Python installs go into a venv inside the clone — never the global
@@ -1010,7 +1020,7 @@ app.post("/api/docker/stop", async (_req, res) => {
 // container (install is het echte risicomoment). Named volumes houden
 // node_modules/pip-cache gescheiden van de host én versnellen herstarts.
 const containerPlan = async (repo, target) => {
-  const commands = await detectRuntime(target);
+  const commands = await detectRuntime(target, false);
   if (commands.type === "Docker Compose") {
     return { command: { cmd: "docker", args: ["compose", "up"], label: "docker compose up" } };
   }
@@ -1021,9 +1031,9 @@ const containerPlan = async (repo, target) => {
   const port = String(repo.containerPort || repo.lastPort || "").trim();
   const inner = [];
   if (commands.type === "Node") {
-    const script = commands.start?.label?.replace(/^npm /, "") || "";
-    if (!script) return { error: "Geen startcommando gedetecteerd." };
-    inner.push("npm install", `npm ${script}`);
+    if (!commands.start) return { error: "Geen startcommando gedetecteerd." };
+    const prefix = commands.install.cmd === "pnpm" ? "corepack " : "";
+    inner.push(prefix + commands.install.label, prefix + commands.start.label);
   } else if (commands.type === "Python") {
     const hasReq = await fileExists(path.join(target, "requirements.txt"));
     inner.push(hasReq ? "pip install -r requirements.txt" : "pip install -e .");
@@ -1126,7 +1136,7 @@ app.get("/api/runtimes", async (_req, res) => {
     for (const repo of store.repos) {
       const target = cloneTarget(repo);
       if (!(await fileExists(target))) continue;
-      const commands = await detectRuntime(target);
+      const commands = await detectRuntime(target, !repo.containerMode && process.platform === "win32");
       const run = running.get(repo.id);
       items.push({
         id: repo.id,
@@ -1139,7 +1149,7 @@ app.get("/api/runtimes", async (_req, res) => {
         localPath: target,
         type: commands.type,
         canStart: Boolean(commands.start),
-        startLabel: commands.start?.label || "",
+        startLabel: commands.start?.label || commands.startReason || "",
         installLabel: commands.install?.label || "",
         installStatus: repo.installStatus || "",
         installedAt: repo.installedAt || "",
@@ -1294,7 +1304,7 @@ app.post("/api/notebook/:owner/:repo/start", async (req, res) => {
     const target = cloneTarget(repo);
     if (!(await fileExists(target))) return res.status(404).json({ error: "Repository is not cloned yet." });
     const commands = await detectRuntime(target);
-    if (!commands.start) return res.status(400).json({ error: "No start command detected." });
+    if (!commands.start) return res.status(400).json({ error: commands.startReason || "No start command detected." });
 
     // Port guard: warn (niet blokkeren) als een andere draaiende repo de
     // laatst bekende poort van deze repo al bezet.
