@@ -1,7 +1,7 @@
 import { nodePlan } from "./node-plan.js";
 import { packageRuntime } from "./package-runtime.js";
 import {
-  describeRuntime, goImageFor, goMainPackage, logIsStale, packageJsonIsSidecar, parsePyLauncher, pickPython,
+  describeRuntime, goImageFor, goMainPackage, packageJsonIsSidecar, staleNote, parsePyLauncher, pickPython,
   pythonImageFor, requiresPythonFrom, satisfiesPython, venvVersionFrom
 } from "./runtime-detect.js";
 import express from "express";
@@ -463,11 +463,27 @@ const findGoMainFiles = async (target) => {
   return found;
 };
 
-const runtimeFacts = async (target, commands) => describeRuntime({
-  commands,
-  installed: commands?.type === "Python" ? await installedPythons() : [],
-  venvVersion: venvVersionFrom(await readText(path.join(target, ".venv", "pyvenv.cfg")))
-});
+// Lokale toolchain-versie, zodat de AI niet uit een oude containerlog afleidt
+// welke Go/Node er op de pc staat.
+const TOOL_VERSION = { Go: ["go", ["version"]], Node: ["node", ["-v"]], Rust: ["cargo", ["--version"]] };
+const runtimeFacts = async (target, commands) => {
+  const lines = describeRuntime({
+    commands,
+    installed: commands?.type === "Python" ? await installedPythons() : [],
+    venvVersion: venvVersionFrom(await readText(path.join(target, ".venv", "pyvenv.cfg")))
+  });
+  const tool = TOOL_VERSION[commands?.type];
+  if (tool) {
+    const result = await runQuick(tool[0], tool[1], 6000);
+    lines.push(result.ok ? `Lokaal geïnstalleerd: ${result.out.trim().split(/\r?\n/)[0]}.` : `${tool[0]} staat niet op PATH van deze pc.`);
+  }
+  if (commands?.type === "Go") {
+    const goMod = await readText(path.join(target, "go.mod"));
+    const want = /^\s*go\s+([\d.]+)/m.exec(goMod)?.[1];
+    if (want) lines.push(`go.mod vraagt Go ${want}; nieuwere lokale Go is prima (GOTOOLCHAIN haalt zo nodig zelf de juiste).`);
+  }
+  return lines;
+};
 
 const goPlan = async (target) => {
   const pkgPath = await goMainPackage(await findGoMainFiles(target), path.basename(target));
@@ -1717,16 +1733,14 @@ app.post("/api/notebook/:owner/:repo/diagnose", async (req, res) => {
         facts = await runtimeFacts(target, commands);
       }
     } catch {}
-    const stale = logIsStale(log, commands);
-
     const prompt = [
       "Je bent een nuchtere Windows-devops-hulp. Een lokale app (Repo Notebook) probeerde een GitHub-repo te installeren of starten en dat faalde.",
+      staleNote(log, commands),
       `Repo: ${repo.fullName} (${repo.language || "onbekende taal"})`,
       commands
         ? `Gedetecteerde commando's: install = ${commands.install?.label || "-"} | start = ${commands.start?.label || "-"}`
         : "De repo is (nog) niet gekloond.",
       ...facts,
-      stale ? "LET OP: de fout in de log komt van een ouder commando dan wat de app nu kiest. Zeg dan eerst: waarschijnlijk al opgelost, probeer Installeren opnieuw." : "",
       repo.lastError ? `Laatst geregistreerde fout (${repo.lastError.op}, ${repo.lastError.at}): ${repo.lastError.message}` : "",
       "Runlog (staart, oudste eerst):",
       "```",
@@ -1781,9 +1795,7 @@ app.post("/api/notebook/:owner/:repo/autofix/plan", async (req, res) => {
       commands = await detectRuntime(target);
       facts = await runtimeFacts(target, commands);
     } catch {}
-    const stale = logIsStale(log, commands);
-
-    const result = await callAi(buildAutofixPrompt({ repo, commands, log, round, history, facts, stale }), { json: true, maxTokens: 900 });
+    const result = await callAi(buildAutofixPrompt({ repo, commands, log, round, history, facts, stale: staleNote(log, commands) }), { json: true, maxTokens: 900 });
     if (!result.available) return res.status(503).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
     const fallbackRetry = repo.lastError?.op === "install" ? "install" : "start";
     const plan = {

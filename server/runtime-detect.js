@@ -103,7 +103,12 @@ export const describeRuntime = ({ commands, installed = [], venvVersion = null }
   if (commands.type === "Python") {
     lines.push(`Python-eis van de repo: ${commands.pythonSpec || "geen (requires-python/.python-version ontbreekt)"}.`);
     if (installed.length) lines.push(`Geïnstalleerde Pythons (py -0p): ${installed.map(item => item.tag).join(", ")}.`);
-    if (venvVersion) lines.push(`Huidige .venv draait op Python ${venvVersion.join(".")}.`);
+    if (venvVersion) {
+      const ok = satisfiesPython(venvVersion, commands.pythonSpec);
+      lines.push(ok
+        ? `Huidige .venv draait op Python ${venvVersion.join(".")} en VOLDOET aan de eis. Een Python-versiefout in de log is dus al opgelost: het advies is opnieuw Installeren, geen andere Python.`
+        : `Huidige .venv draait op Python ${venvVersion.join(".")} en voldoet NIET aan de eis; de app bouwt hem bij Installeren opnieuw op.`);
+    }
     lines.push("De app kiest zelf een passende Python via de py-launcher en bouwt een .venv met de verkeerde versie opnieuw op (--clear).");
     if (commands.installBlocked) lines.push(`Blokkade: ${commands.installBlocked}`);
   }
@@ -115,16 +120,32 @@ export const describeRuntime = ({ commands, installed = [], venvVersion = null }
 
 // Komt het laatste commando in de log niet overeen met wat de app nu kiest,
 // dan is de fout in de log waarschijnlijk van een oudere detectie.
-export const logIsStale = (log, commands) => {
+export const lastLogCommand = (log) => {
   const ran = [...String(log || "").matchAll(/^\$ (.+)$/gm)].map(match => match[1].trim());
-  if (!ran.length || !commands) return false;
+  return ran.length ? ran[ran.length - 1] : "";
+};
+
+export const logIsStale = (log, commands) => {
+  const last = lastLogCommand(log);
+  if (!last || !commands) return false;
   const current = [
     ...(commands.install?.steps || [commands.install]).filter(Boolean).map(step => step.label),
     commands.install?.label,
     commands.start?.label
   ].filter(Boolean);
-  const last = ran[ran.length - 1];
   return !last.startsWith("[AI-fix]") && !current.includes(last);
+};
+
+// Bovenaan de prompt: kleine modellen negeren een hint die tussen de rest staat.
+export const staleNote = (log, commands) => {
+  if (!logIsStale(log, commands)) return "";
+  const now = [commands.install?.label, commands.start?.label].filter(Boolean).join(" → ");
+  return [
+    "BELANGRIJK — LEES DIT EERST:",
+    `De fout in de runlog komt van een OUD commando (\`${lastLogCommand(log)}\`).`,
+    `De app gebruikt nu: \`${now}\`. Die oude fout is dus vermoedelijk al opgelost.`,
+    "Baseer je NIET op versies of paden uit die oude log. Het juiste advies is: klik opnieuw op Installeren/Starten en kom terug als er een nieuwe fout is."
+  ].join("\n");
 };
 
 // --- Node vs Go ---
