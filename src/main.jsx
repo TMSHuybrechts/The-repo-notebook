@@ -492,7 +492,7 @@ function App() {
             <Globe size={15} />{" "}{t("Oogst")}
           </button>
           <button className={view === "history" ? "active" : ""} onClick={() => setView("history")} type="button">
-            <ClipboardList size={15} /> Geschiedenis
+            <ClipboardList size={15} /> {t("Geschiedenis")}
           </button>
         </div>
       </div>
@@ -942,13 +942,13 @@ function LetterRail({ groups, letter, setLetter }) {
 function RepoStatsMenu({ cloneFilter, repos, setCloneFilter }) {
   const cloned = repos.filter((repo) => repo.localPath).length;
   const rows = [
-    { key: "", label: "Totaal", count: repos.length },
-    { key: "cloned", label: "Gekloond", count: cloned },
-    { key: "notcloned", label: "Niet gekloond", count: repos.length - cloned }
+    { key: "", label: t("Totaal"), count: repos.length },
+    { key: "cloned", label: t("Gekloond"), count: cloned },
+    { key: "notcloned", label: t("Niet gekloond"), count: repos.length - cloned }
   ];
   return (
     <details className="stats-menu">
-      <summary title="Aantal repo's en hoeveel gekloond">
+      <summary title={t("Aantal repo's en hoeveel gekloond")}>
         {repos.length} · <HardDriveDownload size={13} /> {cloned} <ChevronDown size={13} />
       </summary>
       <div className="stats-pop">
@@ -970,19 +970,19 @@ function NotebookList({ categories, catFilter, cloneFilter, filtered, letter, qu
   }, {});
   const searchText = query.trim();
   const activeHints = [
-    letter && `letter ${letter}`,
-    searchText && `zoekterm "${searchText}"`,
-    catFilter && `categorie ${catFilter}`,
-    statusFilter && `status ${STATUS[statusFilter]?.label || statusFilter}`,
-    cloneFilter && (cloneFilter === "cloned" ? "gekloond" : "niet gekloond")
+    letter && t("letter {0}", [letter]),
+    searchText && t("zoekterm \"{0}\"", [searchText]),
+    catFilter && t("categorie {0}", [catFilter]),
+    statusFilter && t("status {0}", [STATUS[statusFilter] ? t(STATUS[statusFilter].label) : statusFilter]),
+    cloneFilter && (cloneFilter === "cloned" ? t("gekloond") : t("niet gekloond"))
   ].filter(Boolean);
   const activeFilters = activeHints.length > 0;
 
   return (
     <aside className="notebook">
       <div className="list-head">
-        <span title={activeFilters ? `Gefilterd op: ${activeHints.join(", ")}` : undefined}>
-          {activeFilters ? `${filtered.length} van ${repos.length}` : `${repos.length} repositories`}
+        <span title={activeFilters ? t("Gefilterd op: {0}", [activeHints.join(", ")]) : undefined}>
+          {activeFilters ? t("{0} van {1}", [filtered.length, repos.length]) : t("{0} repositories", [repos.length])}
           {activeFilters && <small style={{ display: "block", opacity: 0.7 }}>{activeHints.join(" · ")}</small>}
         </span>
         <RepoStatsMenu cloneFilter={cloneFilter} repos={repos} setCloneFilter={setCloneFilter} />

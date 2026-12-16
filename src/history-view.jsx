@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from "react";
 import { historyDay, historyEntries } from "./history.js";
 import "./history.css";
+import { getLocale, t } from "./i18n";
 
-const day = new Intl.DateTimeFormat("nl-BE", { dateStyle: "full" });
-const time = new Intl.DateTimeFormat("nl-BE", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const dateLocale = () => (getLocale() === "nl" ? "nl-BE" : "en-GB");
+const formatDay = (at) => new Intl.DateTimeFormat(dateLocale(), { dateStyle: "full" }).format(at);
+const formatTime = (at) => new Intl.DateTimeFormat(dateLocale(), { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(at);
 
 export function HistoryView({ repos, onOpenRepo }) {
   const [query, setQuery] = useState("");
@@ -22,23 +24,23 @@ export function HistoryView({ repos, onOpenRepo }) {
   }, []), [entries, limit]);
 
   return <section className="history-view" aria-labelledby="history-title">
-    <h2 id="history-title">Geschiedenis</h2>
-    <p>Wanneer heb je welke repo toegevoegd aan je notebook? Nieuwste eerst, gegroepeerd per dag.</p>
-    <label className="history-search">Zoek een repo
-      <input type="search" value={query} placeholder="Naam of eigenaar…" onChange={event => { setQuery(event.target.value); setLimit(50); }} />
+    <h2 id="history-title">{t("Geschiedenis")}</h2>
+    <p>{t("Wanneer heb je welke repo toegevoegd aan je notebook? Nieuwste eerst, gegroepeerd per dag.")}</p>
+    <label className="history-search">{t("Zoek een repo")}
+      <input type="search" value={query} placeholder={t("Naam of eigenaar…")} onChange={event => { setQuery(event.target.value); setLimit(50); }} />
     </label>
-    <p role="status">{entries.length} van {repos.length} repo’s{entries.length > limit ? ` · ${limit} getoond` : ""}</p>
-    {!entries.length && <p>{repos.length ? "Geen repo’s gevonden voor deze zoekterm." : "Je notebook is nog leeg. Toegevoegde repo’s verschijnen hier automatisch."}</p>}
+    <p role="status">{t("{0} van {1} repo’s", [entries.length, repos.length])}{entries.length > limit ? ` · ${t("{0} getoond", [limit])}` : ""}</p>
+    {!entries.length && <p>{repos.length ? t("Geen repo’s gevonden voor deze zoekterm.") : t("Je notebook is nog leeg. Toegevoegde repo’s verschijnen hier automatisch.")}</p>}
     {groups.map(group => <section className="history-day" key={group.key}>
-      <h3>{group.key === "unknown" ? "Datum onbekend" : day.format(group.entries[0].at)} <small>· {counts[group.key]} repo’s</small></h3>
+      <h3>{group.key === "unknown" ? t("Datum onbekend") : formatDay(group.entries[0].at)} <small>· {t("{0} repo’s", [counts[group.key]])}</small></h3>
       <ul>{group.entries.map(({ repo, at }) => <li key={repo.id}>
         <button type="button" onClick={() => onOpenRepo(repo.id)}>
           <span><strong>{repo.fullName || `${repo.owner}/${repo.name}`}</strong>{repo.description && <small>{repo.description}</small>}</span>
-          {Number.isFinite(at) ? <time dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString("nl-BE")}>{time.format(at)}</time> : <small>Onbekend</small>}
+          {Number.isFinite(at) ? <time dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString(dateLocale())}>{formatTime(at)}</time> : <small>{t("Onbekend")}</small>}
         </button>
       </li>)}</ul>
     </section>)}
-    {entries.length > limit && <button type="button" onClick={() => setLimit(value => value + 50)}>Toon meer ({entries.length - limit} resterend)</button>}
-    <p className="history-note">Alleen repo’s die nog in je notebook staan. Een daggroep is geen afzonderlijke import. Ontbrekende datums worden niet geschat.</p>
+    {entries.length > limit && <button type="button" onClick={() => setLimit(value => value + 50)}>{t("Toon meer ({0} resterend)", [entries.length - limit])}</button>}
+    <p className="history-note">{t("Alleen repo’s die nog in je notebook staan. Een daggroep is geen afzonderlijke import. Ontbrekende datums worden niet geschat.")}</p>
   </section>;
 }

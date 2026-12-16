@@ -1795,7 +1795,7 @@ app.post("/api/notebook/:owner/:repo/autofix/plan", async (req, res) => {
       commands = await detectRuntime(target);
       facts = await runtimeFacts(target, commands);
     } catch {}
-    const result = await callAi(buildAutofixPrompt({ repo, commands, log, round, history, facts, stale: staleNote(log, commands) }), { json: true, maxTokens: 900 });
+    const result = await callAi(buildAutofixPrompt({ repo, commands, log, round, history, facts, stale: staleNote(log, commands), locale: req.locale }), { json: true, maxTokens: 900 });
     if (!result.available) return res.status(503).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
     const fallbackRetry = repo.lastError?.op === "install" ? "install" : "start";
     const plan = {

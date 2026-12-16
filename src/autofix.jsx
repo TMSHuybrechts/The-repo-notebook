@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Loader2, Play, SkipForward, Square, Wand2, XCircle } from "lucide-react";
 import { autofixPlan, autofixRun, installRepo, loadLog, loadRuntime, startContainer, startRepo } from "./api";
+import { t } from "./i18n";
 
 // AI-fix: de AI stelt PowerShell-commando's voor, jij keurt elk commando
 // goed (of past het aan / slaat het over). Zijn ze allemaal afgehandeld,
@@ -84,7 +85,7 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
   const nextRoundOrGiveUp = (nextHistory, reason) => {
     if (round >= MAX_ROUNDS) {
       setHistory(nextHistory);
-      setMessage(`${reason} Na ${MAX_ROUNDS} rondes geef ik het op — bekijk de log of de handmatige stappen.`);
+      setMessage(`${reason} ${t("Na {0} rondes geef ik het op — bekijk de log of de handmatige stappen.", [MAX_ROUNDS])}`);
       setPhase("failed");
       return;
     }
@@ -94,7 +95,7 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
   const retry = async (nextHistory) => {
     const op = plan?.retry === "none" ? "" : plan?.retry || "start";
     if (!op) {
-      setMessage("Volgens de AI valt er niets automatisch opnieuw te proberen.");
+      setMessage(t("Volgens de AI valt er niets automatisch opnieuw te proberen."));
       setPhase("failed");
       return;
     }
@@ -124,11 +125,11 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
       }
       nextRoundOrGiveUp(
         [...nextHistory, { command: `[app] ${op} + start`, ok: false, code: null, output: check.output || "" }],
-        "Opnieuw starten lukte nog niet."
+        t("Opnieuw starten lukte nog niet.")
       );
     } catch (err) {
       if (isCancelled()) return;
-      nextRoundOrGiveUp([...nextHistory, { command: `[app] ${op}`, ok: false, code: null, output: err.message }], `${op} faalde opnieuw.`);
+      nextRoundOrGiveUp([...nextHistory, { command: `[app] ${op}`, ok: false, code: null, output: err.message }], t("{0} faalde opnieuw.", [op]));
     }
   };
 
@@ -139,7 +140,7 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
     setSteps(nextSteps);
     setHistory(nextHistory);
     if (nextSteps.some((step) => step.status === "failed")) {
-      nextRoundOrGiveUp(nextHistory, "Een fix-commando mislukte.");
+      nextRoundOrGiveUp(nextHistory, t("Een fix-commando mislukte."));
       return;
     }
     if (nextSteps.some((step) => step.status === "pending" || step.status === "running")) return;
@@ -179,10 +180,10 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
     if (!repo.lastError || runtimeRunning) return null;
     return (
       <div className="autofix autofix-idle">
-        <button className="autofix-go" onClick={begin} title="AI stelt commando's voor, jij keurt goed, daarna probeert de app zelf opnieuw">
-          <Wand2 size={15} /> Laat AI dit fixen
+        <button className="autofix-go" onClick={begin} title={t("AI stelt commando's voor, jij keurt goed, daarna probeert de app zelf opnieuw")}>
+          <Wand2 size={15} /> {t("Laat AI dit fixen")}
         </button>
-        <span>Je keurt elk commando eerst zelf goed.</span>
+        <span>{t("Je keurt elk commando eerst zelf goed.")}</span>
       </div>
     );
   }
@@ -194,39 +195,39 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
   return (
     <div className="autofix">
       <div className="autofix-head">
-        <Wand2 size={14} /> AI-fix · ronde {round}/{MAX_ROUNDS}
+        <Wand2 size={14} /> {t("AI-fix · ronde {0}/{1}", [round, MAX_ROUNDS])}
         {plan?.provider && (
           <span>
             {plan.provider}
             {plan.model ? ` · ${plan.model}` : ""}
           </span>
         )}
-        <button className="autofix-stop" onClick={stop} title="Stop de AI-fix">
-          <Square size={12} /> {["done", "failed", "error"].includes(phase) ? "Sluiten" : "Stop"}
+        <button className="autofix-stop" onClick={stop} title={t("Stop de AI-fix")}>
+          <Square size={12} /> {["done", "failed", "error"].includes(phase) ? t("Sluiten") : t("Stop")}
         </button>
       </div>
 
       {lastFailure && (
         <p className="autofix-prev">
-          <XCircle size={13} /> Vorige ronde mislukte op <code>{lastFailure.command}</code>
+          <XCircle size={13} /> {t("Vorige ronde mislukte op")} <code>{lastFailure.command}</code>
           {lastFailure.output ? ` — ${String(lastFailure.output).trim().split("\n").pop().slice(0, 160)}` : ""}
         </p>
       )}
 
       {phase === "planning" && (
         <p className="autofix-status">
-          <Loader2 className="spin" size={14} /> AI zoekt een oplossing{round > 1 ? " (met wat al geprobeerd werd)" : ""}…
+          <Loader2 className="spin" size={14} /> {round > 1 ? t("AI zoekt een oplossing (met wat al geprobeerd werd)…") : t("AI zoekt een oplossing…")}
         </p>
       )}
 
       {plan && phase !== "planning" && (
         <>
           <p className="autofix-cause">
-            <strong>Oorzaak:</strong> {plan.cause}
+            <strong>{t("Oorzaak:")}</strong> {t(plan.cause)}
           </p>
           {plan.manual && (
             <div className="autofix-manual">
-              <strong>Dit moet je zelf doen:</strong> {plan.manual}
+              <strong>{t("Dit moet je zelf doen:")}</strong> {plan.manual}
             </div>
           )}
           {steps.length > 0 && (
@@ -236,12 +237,12 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
                   {step.why && <div className="autofix-why">{step.why}</div>}
                   {step.risk === "high" && (
                     <div className="autofix-risk">
-                      <AlertTriangle size={13} /> Opgelet: {step.riskReasons.join(", ")}. Lees dit commando goed.
+                      <AlertTriangle size={13} /> {t("Opgelet: {0}. Lees dit commando goed.", [step.riskReasons.map((reason) => t(reason)).join(", ")])}
                     </div>
                   )}
                   <div className="autofix-cmd-row">
                     <input
-                      aria-label={`Commando ${index + 1}`}
+                      aria-label={t("Commando {0}", [index + 1])}
                       className="autofix-cmd"
                       disabled={step.status !== "pending" || busy}
                       onChange={(event) => editStep(index, event.target.value)}
@@ -254,11 +255,11 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
                           className="autofix-run"
                           disabled={busy || index !== firstPending}
                           onClick={() => runStep(index)}
-                          title={index !== firstPending ? "Eerst het vorige commando" : "Voer dit commando uit in de repo-map"}
+                          title={index !== firstPending ? t("Eerst het vorige commando") : t("Voer dit commando uit in de repo-map")}
                         >
-                          <Play size={13} /> Uitvoeren
+                          <Play size={13} /> {t("Uitvoeren")}
                         </button>
-                        <button disabled={busy || index !== firstPending} onClick={() => skipStep(index)} title="Sla dit commando over">
+                        <button disabled={busy || index !== firstPending} onClick={() => skipStep(index)} title={t("Sla dit commando over")}>
                           <SkipForward size={13} />
                         </button>
                       </>
@@ -266,7 +267,7 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
                     {step.status === "running" && <Loader2 className="spin" size={15} />}
                     {step.status === "ok" && <CheckCircle2 className="ok" size={16} />}
                     {step.status === "failed" && <XCircle className="bad" size={16} />}
-                    {step.status === "skipped" && <span className="autofix-skipped">overgeslagen</span>}
+                    {step.status === "skipped" && <span className="autofix-skipped">{t("overgeslagen")}</span>}
                   </div>
                   {step.output && step.status !== "skipped" && <pre className="autofix-output">{step.output.slice(-1500)}</pre>}
                 </li>
@@ -275,35 +276,35 @@ export function AutofixPanel({ canStart, onRepoUpdate, onRuntime, repo, runtimeR
           )}
           {steps.length === 0 && phase === "review" && plan.retry !== "none" && (
             <button className="autofix-go" onClick={() => retry(history)}>
-              <Play size={14} /> Geen commando's nodig — opnieuw {plan.retry === "install" ? "installeren" : "starten"}
+              <Play size={14} /> {plan.retry === "install" ? t("Geen commando's nodig — opnieuw installeren") : t("Geen commando's nodig — opnieuw starten")}
             </button>
           )}
           {steps.length === 0 && phase === "review" && plan.retry === "none" && (
-            <p className="autofix-status">De AI ziet geen automatische fix. Volg de stap hierboven en klik daarna Start.</p>
+            <p className="autofix-status">{t("De AI ziet geen automatische fix. Volg de stap hierboven en klik daarna Start.")}</p>
           )}
         </>
       )}
 
       {phase === "retrying" && (
         <p className="autofix-status">
-          <Loader2 className="spin" size={14} /> Opnieuw {plan?.retry === "install" ? "installeren en starten" : "starten"}…
+          <Loader2 className="spin" size={14} /> {plan?.retry === "install" ? t("Opnieuw installeren en starten…") : t("Opnieuw starten…")}
         </p>
       )}
       {phase === "verifying" && (
         <p className="autofix-status">
-          <Loader2 className="spin" size={14} /> Even kijken of hij blijft draaien…
+          <Loader2 className="spin" size={14} /> {t("Even kijken of hij blijft draaien…")}
         </p>
       )}
       {phase === "done" && (
         <p className="autofix-status good">
-          <CheckCircle2 size={15} /> Gefixt — de repo draait.
+          <CheckCircle2 size={15} /> {t("Gefixt — de repo draait.")}
         </p>
       )}
       {(phase === "failed" || phase === "error") && (
         <div className="autofix-fail">
           <p>{message}</p>
           <button onClick={begin}>
-            <Wand2 size={13} /> Opnieuw beginnen
+            <Wand2 size={13} /> {t("Opnieuw beginnen")}
           </button>
         </div>
       )}

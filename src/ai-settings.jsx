@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { CheckCircle2, Cpu, Loader2, X, XCircle, Zap } from "lucide-react";
 import { loadAiSettings, saveAiSettings, testAiSettings } from "./api";
+import { t } from "./i18n";
 
 // AI-keuzemenu: welke AI de diagnose, AI-fix en oordelen gebruiken.
 // Lokale Ollama is gratis maar kost RAM; Anthropic/OpenAI kosten geld per
@@ -70,25 +71,25 @@ export function AiSettingsDialog({ onClose }) {
 
   return (
     <div className="modal-backdrop" role="presentation">
-      <section aria-label="AI-instellingen" className="clone-modal ai-modal" role="dialog">
+      <section aria-label={t("AI-instellingen")} className="clone-modal ai-modal" role="dialog">
         <div className="modal-head">
           <div>
-            <h2>Welke AI gebruikt de app?</h2>
-            <p>Voor AI-diagnose, AI-fix en "is dit de moeite?"-oordelen.</p>
+            <h2>{t("Welke AI gebruikt de app?")}</h2>
+            <p>{t("Voor AI-diagnose, AI-fix en \"is dit de moeite?\"-oordelen.")}</p>
           </div>
-          <button aria-label="Sluit AI-venster" className="icon" onClick={onClose}>
+          <button aria-label={t("Sluit AI-venster")} className="icon" onClick={onClose}>
             <X size={18} />
           </button>
         </div>
         {error && <div className="clone-error">{error}</div>}
         {!draft && !error && (
           <div className="mcp-loading">
-            <Loader2 className="spin" size={18} /> Laden…
+            <Loader2 className="spin" size={18} /> {t("Laden…")}
           </div>
         )}
         {draft && info && (
           <>
-            <div className="ai-providers" role="radiogroup" aria-label="AI-provider">
+            <div className="ai-providers" role="radiogroup" aria-label={t("AI-provider")}>
               {PROVIDERS.map((item) => (
                 <label className={`ai-provider ${draft.provider === item.id ? "on" : ""} ${keyMissing(item.id) ? "disabled" : ""}`} key={item.id}>
                   <input
@@ -98,13 +99,13 @@ export function AiSettingsDialog({ onClose }) {
                     onChange={() => update({ provider: item.id })}
                     type="radio"
                   />
-                  <strong>{item.label}</strong>
+                  <strong>{t(item.label)}</strong>
                   <span>
                     {keyMissing(item.id)
-                      ? "Geen API-key gevonden"
+                      ? t("Geen API-key gevonden")
                       : item.id === "ollama" && !info.ollama.running
-                        ? "Ollama draait nu niet"
-                        : item.hint}
+                        ? t("Ollama draait nu niet")
+                        : t(item.hint)}
                   </span>
                 </label>
               ))}
@@ -112,11 +113,11 @@ export function AiSettingsDialog({ onClose }) {
 
             <div className="ai-models">
               <label className="mcp-field">
-                <span>Ollama-model</span>
+                <span>{t("Ollama-model")}</span>
                 <select onChange={(event) => setModel("ollama", event.target.value)} value={draft.models.ollama}>
-                  <option value="">Eerste lokale model (automatisch)</option>
+                  <option value="">{t("Eerste lokale model (automatisch)")}</option>
                   {draft.models.ollama && !info.ollama.models.includes(draft.models.ollama) && (
-                    <option value={draft.models.ollama}>{draft.models.ollama} (niet gevonden)</option>
+                    <option value={draft.models.ollama}>{t("{0} (niet gevonden)", [draft.models.ollama])}</option>
                   )}
                   {info.ollama.models.map((model) => (
                     <option key={model} value={model}>
@@ -126,7 +127,7 @@ export function AiSettingsDialog({ onClose }) {
                 </select>
               </label>
               <label className="mcp-field">
-                <span>Anthropic-model</span>
+                <span>{t("Anthropic-model")}</span>
                 <input
                   onChange={(event) => setModel("anthropic", event.target.value)}
                   placeholder={info.defaults.anthropic}
@@ -135,7 +136,7 @@ export function AiSettingsDialog({ onClose }) {
                 />
               </label>
               <label className="mcp-field">
-                <span>OpenAI-model</span>
+                <span>{t("OpenAI-model")}</span>
                 <input onChange={(event) => setModel("openai", event.target.value)} placeholder={info.defaults.openai} spellCheck={false} value={draft.models.openai} />
               </label>
             </div>
@@ -143,28 +144,28 @@ export function AiSettingsDialog({ onClose }) {
             <label className="ai-fallback">
               <input checked={draft.fallback} onChange={(event) => update({ fallback: event.target.checked })} type="checkbox" />
               <span>
-                <strong>Doorvallen als de AI faalt</strong> — bv. Anthropic zonder krediet → OpenAI. Bulk-oordelen vallen nooit door naar een betalende AI.
+                <strong>{t("Doorvallen als de AI faalt")}</strong> {t("— bv. Anthropic zonder krediet → OpenAI. Bulk-oordelen vallen nooit door naar een betalende AI.")}
               </span>
             </label>
 
             <div className="ai-actions">
               <button className="ai-save" disabled={busy !== ""} onClick={save} type="button">
-                {busy === "save" ? <Loader2 className="spin" size={14} /> : <CheckCircle2 size={14} />} {saved ? "Bewaard" : "Bewaren"}
+                {busy === "save" ? <Loader2 className="spin" size={14} /> : <CheckCircle2 size={14} />} {saved ? t("Bewaard") : t("Bewaren")}
               </button>
-              <button disabled={busy !== ""} onClick={runTest} title="Stuurt één kort vraagje naar de gekozen AI" type="button">
-                {busy === "test" ? <Loader2 className="spin" size={14} /> : <Zap size={14} />} Test
+              <button disabled={busy !== ""} onClick={runTest} title={t("Stuurt één kort vraagje naar de gekozen AI")} type="button">
+                {busy === "test" ? <Loader2 className="spin" size={14} /> : <Zap size={14} />} {t("Test")}
               </button>
               <span className="ai-active">
-                <Cpu size={13} /> Nu actief: {info.active.available ? info.active.provider : "geen"}
+                <Cpu size={13} /> {t("Nu actief: {0}", [info.active.available ? info.active.provider : t("geen")])}
               </span>
             </div>
 
             {test && test.ok && (
               <div className="ai-test good">
-                <CheckCircle2 size={14} /> {test.provider} · {test.model} antwoordde in {(test.ms / 1000).toFixed(1)} s
+                <CheckCircle2 size={14} /> {t("{0} · {1} antwoordde in {2} s", [test.provider, test.model, (test.ms / 1000).toFixed(1)])}
                 {test.fallbackFrom?.length > 0 && (
                   <div className="ai-test-fallback">
-                    Eerst geprobeerd en mislukt: {test.fallbackFrom.map((item) => `${item.provider} (${item.error.slice(0, 90)})`).join(", ")}
+                    {t("Eerst geprobeerd en mislukt: {0}", [test.fallbackFrom.map((item) => `${item.provider} (${item.error.slice(0, 90)})`).join(", ")])}
                   </div>
                 )}
               </div>

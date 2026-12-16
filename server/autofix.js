@@ -47,8 +47,9 @@ const formatHistory = (history) =>
     })
     .join("\n");
 
-export const buildAutofixPrompt = ({ repo, commands, log, round, history = [], facts = [], stale = "" }) =>
-  [
+export const buildAutofixPrompt = ({ repo, commands, log, round, history = [], facts = [], stale = "", locale = "nl" }) => {
+  const language = locale === "nl" ? "het Nederlands" : "het Engels (English)";
+  return [
     "Je bent een nuchtere Windows-devops-hulp in de app Repo Notebook. Een GitHub-repo installeren of starten faalde.",
     stale ? `${stale}
 Geef in dat geval GEEN commando's: zet commands op [] en retry op "install".` : "",
@@ -78,11 +79,13 @@ Geef in dat geval GEEN commando's: zet commands op [] en retry op "install".` : 
     "```",
     "",
     "Antwoord met ENKEL geldige JSON, geen uitleg eromheen, in dit formaat:",
-    '{"cause":"oorzaak in één Nederlandse zin","commands":[{"cmd":"PowerShell-commando","why":"korte reden in het Nederlands"}],"retry":"install|start|none","manual":"wat de gebruiker zelf moet doen, of lege string"}',
+    '{"cause":"oorzaak in één zin","commands":[{"cmd":"PowerShell-commando","why":"korte reden"}],"retry":"install|start|none","manual":"wat de gebruiker zelf moet doen, of lege string"}',
+    `Schrijf cause, why en manual in ${language}.`,
     "retry = wat de app daarna opnieuw moet proberen. 'none' als er niets automatisch te fixen valt."
   ]
     .filter((line) => line !== "")
     .join("\n");
+};
 
 // Haalt het eerste gebalanceerde {...}-object uit een AI-antwoord. Lokale
 // modellen zetten er vaak ```json-fences of een inleidende zin rond.
