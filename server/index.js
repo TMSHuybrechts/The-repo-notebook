@@ -1,4 +1,9 @@
 import { nodePlan } from "./node-plan.js";
+import { packageRuntime } from "./package-runtime.js";
+import {
+  goImageFor, goMainPackage, packageJsonIsSidecar, parsePyLauncher, pickPython,
+  pythonImageFor, requiresPythonFrom, satisfiesPython, venvVersionFrom
+} from "./runtime-detect.js";
 import express from "express";
 import fs from "node:fs/promises";
 import { createReadStream, readFileSync, unlinkSync, existsSync } from "node:fs";
@@ -173,6 +178,13 @@ const commandSpec = (cmd, args) => {
       }
     }
     throw new Error("Dit project gebruikt pnpm, maar Repo Notebook vindt pnpm niet op PATH.");
+  }
+  // yarn staat zelden op PATH (en corepack zit niet meer in Node 25+). Via
+  // `npm exec` draait een vaste yarn 1; die zet zelf een yarn-shim op PATH
+  // voor scripts die intern weer "yarn …" aanroepen, en volgt een yarnPath
+  // uit .yarnrc(.yml) voor Berry-repos.
+  if (cmd === "yarn") {
+    return commandSpec("npm", ["exec", "--yes", "--package=yarn@1.22.22", "--", "yarn", ...args]);
   }
   if (cmd === "npm") {
     if (process.env.npm_execpath) {
@@ -408,11 +420,82 @@ const tailLog = async (repo) => {
   }
 };
 
+const readText = (file) => fs.readFile(file, "utf8").catch(() => "");
+
+// Welke Pythons staan er? Via de Windows py-launcher; kort gecachet omdat
+// runtimeFor bij elke UI-refresh detectRuntime aanroept.
+let pyLauncherCache = { at: 0, list: [] };
+const installedPythons = async () => {
+  if (process.platform !== "win32") return [];
+  if (Date.now() - pyLauncherCache.at < 60000) return pyLauncherCache.list;
+  const result = await runQuick("py", ["-0p"], 6000);
+  pyLauncherCache = { at: Date.now(), list: result.ok ? parsePyLauncher(result.out) : [] };
+  return pyLauncherCache.list;
+};
+
+const pythonSpecFor = async (target) => requiresPythonFrom({
+  pyproject: await readText(path.join(target, "pyproject.toml")),
+  pythonVersionFile: await readText(path.join(target, ".python-version"))
+});
+
+// Zoek .go-bestanden met "package main" (max. 3 mappen diep).
+const GO_SKIP = new Set([".git", "vendor", "node_modules", "testdata", "third_party", "examples", "example"]);
+const findGoMainFiles = async (target) => {
+  const found = [];
+  const walk = async (rel, depth) => {
+    let entries;
+    try {
+      entries = await fs.readdir(path.join(target, rel), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (depth < 3 && !GO_SKIP.has(entry.name) && !entry.name.startsWith(".")) await walk(relPath, depth + 1);
+      } else if (entry.name.endsWith(".go") && !entry.name.endsWith("_test.go")) {
+        const head = (await readText(path.join(target, relPath))).slice(0, 4000);
+        if (/^package\s+main\b/m.test(head)) found.push(relPath);
+      }
+    }
+  };
+  await walk("", 0);
+  return found;
+};
+
+const goPlan = async (target) => {
+  const pkgPath = await goMainPackage(await findGoMainFiles(target), path.basename(target));
+  const runArgs = ["run", pkgPath || "."];
+  return {
+    type: "Go",
+    install: { cmd: "go", args: ["mod", "download"], label: "go mod download" },
+    start: pkgPath ? { cmd: "go", args: runArgs, label: `go ${runArgs.join(" ")}` } : null,
+    startReason: pkgPath ? "" : "Geen Go main-package gevonden (geen main.go in de root of onder cmd/).",
+    goPackage: pkgPath || "."
+  };
+};
+
 const detectRuntime = async (target, windows = process.platform === "win32") => {
   const pkgPath = path.join(target, "package.json");
+  const hasGoMod = await fileExists(path.join(target, "go.mod"));
   if (await fileExists(pkgPath)) {
-    const pkg = JSON.parse(await fs.readFile(pkgPath, "utf8"));
-    return nodePlan(pkg, !pkg.packageManager && await fileExists(path.join(target, "pnpm-lock.yaml")), windows);
+    const plan = await packageRuntime(pkgPath, async pkg => ({
+      pkg,
+      plan: nodePlan(
+        pkg,
+        !pkg.packageManager && await fileExists(path.join(target, "pnpm-lock.yaml")),
+        windows,
+        !pkg.packageManager && await fileExists(path.join(target, "yarn.lock"))
+      )
+    }));
+    if (!plan.pkg) return plan;
+    // Go-app met een losse package.json ernaast (SDK-generator, tooling):
+    // dan is Go de echte runtime.
+    if (hasGoMod && packageJsonIsSidecar(plan.pkg)) {
+      const go = await goPlan(target);
+      if (go.start) return go;
+    }
+    return plan.plan;
   }
 
   // Python installs go into a venv inside the clone — never the global
@@ -421,13 +504,32 @@ const detectRuntime = async (target, windows = process.platform === "win32") => 
     ? path.join(target, ".venv", "Scripts", "python.exe")
     : path.join(target, ".venv", "bin", "python");
   const pythonPlan = async (installArgs, installLabel) => {
-    const hasVenv = await fileExists(venvPy);
+    const spec = await pythonSpecFor(target);
+    const venvVersion = venvVersionFrom(await readText(path.join(target, ".venv", "pyvenv.cfg")));
+    const venvOk = (await fileExists(venvPy)) && (!venvVersion || satisfiesPython(venvVersion, spec));
+    const picked = pickPython(await installedPythons(), spec);
+    // Een bestaande venv met de verkeerde Python (bv. 3.11 terwijl de repo
+    // >=3.12 eist) wordt met --clear opnieuw opgebouwd; die map is van ons.
+    const venvArgs = ["-m", "venv", ...(venvVersion && !venvOk ? ["--clear"] : []), ".venv"];
+    const creator = picked
+      ? { cmd: "py", args: [`-${picked.tag}`, ...venvArgs], label: `py -${picked.tag} ${venvArgs.join(" ")}` }
+      : { cmd: process.platform === "win32" ? "python" : "python3", args: venvArgs, label: `python ${venvArgs.join(" ")}` };
     const steps = [];
-    if (!hasVenv) steps.push({ cmd: "python", args: ["-m", "venv", ".venv"], label: "python -m venv .venv" });
+    if (!venvOk) steps.push(creator);
     steps.push({ cmd: venvPy, args: ["-m", "pip", "install", ...installArgs], label: `(.venv) pip install ${installLabel}` });
+    const why = spec ? ` (repo vraagt Python ${spec})` : "";
     return {
-      hasVenv,
-      install: { steps, label: hasVenv ? `(.venv) pip install ${installLabel}` : `venv aanmaken + pip install ${installLabel}` }
+      hasVenv: venvOk,
+      spec,
+      install: {
+        steps,
+        label: venvOk
+          ? `(.venv) pip install ${installLabel}`
+          : `venv aanmaken met ${picked ? `Python ${picked.tag}` : "python"}${why} + pip install ${installLabel}`
+      },
+      warning: spec && !picked && process.platform === "win32"
+        ? `Deze repo vraagt Python ${spec}, maar die versie staat niet op deze pc (py -0p). Installeer ze eerst.`
+        : ""
     };
   };
 
@@ -443,6 +545,8 @@ const detectRuntime = async (target, windows = process.platform === "win32") => 
     return {
       type: "Python",
       install: plan.install,
+      installBlocked: plan.warning,
+      pythonSpec: plan.spec,
       start: pyEntry
         ? plan.hasVenv
           ? { cmd: venvPy, args: [pyEntry], label: `(.venv) python ${pyEntry}` }
@@ -456,6 +560,8 @@ const detectRuntime = async (target, windows = process.platform === "win32") => 
     return {
       type: "Python",
       install: plan.install,
+      installBlocked: plan.warning,
+      pythonSpec: plan.spec,
       start: null
     };
   }
@@ -468,13 +574,7 @@ const detectRuntime = async (target, windows = process.platform === "win32") => 
     };
   }
 
-  if (await fileExists(path.join(target, "go.mod"))) {
-    return {
-      type: "Go",
-      install: { cmd: "go", args: ["mod", "download"], label: "go mod download" },
-      start: { cmd: "go", args: ["run", "."], label: "go run ." }
-    };
-  }
+  if (hasGoMod) return goPlan(target);
 
   if (
     (await fileExists(path.join(target, "docker-compose.yml"))) ||
@@ -1024,15 +1124,19 @@ const containerPlan = async (repo, target) => {
   if (commands.type === "Docker Compose") {
     return { command: { cmd: "docker", args: ["compose", "up"], label: "docker compose up" } };
   }
-  const image = CONTAINER_IMAGES[commands.type];
+  let image = CONTAINER_IMAGES[commands.type];
   if (!image) return { error: `Containermodus ondersteunt nog geen ${commands.type}-repos.` };
+  // Image volgt wat de repo vraagt i.p.v. een vaste versie (golang:1.23
+  // faalde op go.mod "go 1.26").
+  if (commands.type === "Go") image = goImageFor(await readText(path.join(target, "go.mod")));
+  if (commands.type === "Python") image = pythonImageFor(commands.pythonSpec);
 
   const name = containerName(repo);
   const port = String(repo.containerPort || repo.lastPort || "").trim();
   const inner = [];
   if (commands.type === "Node") {
     if (!commands.start) return { error: "Geen startcommando gedetecteerd." };
-    const prefix = commands.install.cmd === "pnpm" ? "corepack " : "";
+    const prefix = ["pnpm", "yarn"].includes(commands.install.cmd) ? "corepack " : "";
     inner.push(prefix + commands.install.label, prefix + commands.start.label);
   } else if (commands.type === "Python") {
     const hasReq = await fileExists(path.join(target, "requirements.txt"));
@@ -1041,7 +1145,8 @@ const containerPlan = async (repo, target) => {
     if (!entry || !/\.py$/.test(entry)) return { error: "Geen Python-startbestand (main/app/server.py) gevonden." };
     inner.push(`python ${entry}`);
   } else if (commands.type === "Go") {
-    inner.push("go run .");
+    if (!commands.start) return { error: commands.startReason || "Geen Go main-package gevonden." };
+    inner.push(`go run ${commands.goPackage}`);
   } else if (commands.type === "Rust") {
     inner.push("cargo run");
   }
@@ -1281,7 +1386,8 @@ app.post("/api/notebook/:owner/:repo/install", async (req, res) => {
     if (!(await fileExists(target))) return res.status(404).json({ error: "Repository is not cloned yet." });
 
     const commands = await detectRuntime(target);
-    if (!commands.install) return res.status(400).json({ error: "No install command detected." });
+    if (!commands.install) return res.status(400).json({ error: commands.startReason || "No install command detected." });
+    if (commands.installBlocked) throw new Error(commands.installBlocked);
     for (const step of commands.install.steps || [commands.install]) {
       await runCommand(repo, target, step);
     }
