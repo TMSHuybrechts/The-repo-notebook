@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  goImageFor, goMainPackage, packageJsonIsSidecar, parsePyLauncher, pickPython,
+  describeRuntime, logIsStale, goImageFor, goMainPackage, packageJsonIsSidecar, parsePyLauncher, pickPython,
   pythonImageFor, requiresPythonFrom, satisfiesPython, venvVersionFrom
 } from "../server/runtime-detect.js";
 import { nodePlan } from "../server/node-plan.js";
@@ -75,4 +75,27 @@ test("yarn: lockfile, packageManager or a script calling yarn all select yarn", 
   assert.equal(nodePlan({ packageManager: "yarn@4.5.0", scripts: { start: "node ." } }, false, true).start.label, "yarn run start");
   assert.equal(nodePlan({ scripts: { start: "yarn generate && yarn build" } }, false, true).install.cmd, "yarn");
   assert.equal(nodePlan({ scripts: { start: "node index.js" } }, false, true).start.label, "npm start");
+});
+
+test("diagnosis facts name the Python requirement, installed versions and current venv", () => {
+  const lines = describeRuntime({
+    commands: { type: "Python", pythonSpec: ">=3.12,<3.14", install: { label: "x" } },
+    installed: parsePyLauncher(PY_LIST),
+    venvVersion: [3, 11]
+  }).join("\n");
+  assert.match(lines, />=3\.12,<3\.14/);
+  assert.match(lines, /3\.14, 3\.13, 3\.11, 3\.10/);
+  assert.match(lines, /Python 3\.11/);
+  assert.deepEqual(describeRuntime({ commands: null }), []);
+  assert.match(describeRuntime({ commands: { type: "Go", goPackage: "./cmd/artex" } }).join(" "), /\.\/cmd\/artex/);
+});
+
+test("a log whose last command differs from today's detection is stale", () => {
+  const go = { type: "Go", install: { label: "go mod download" }, start: { label: "go run ./cmd/artex" } };
+  assert.ok(logIsStale("\n\n$ go run .\nno Go files\n", go));
+  assert.ok(!logIsStale("\n\n$ go run ./cmd/artex\nboom\n", go));
+  assert.ok(!logIsStale("\n\n$ [AI-fix] npm install --force\n", go));
+  const py = { type: "Python", install: { label: "venv…", steps: [{ label: "py -3.13 -m venv .venv" }, { label: "(.venv) pip install -r requirements.txt" }] } };
+  assert.ok(!logIsStale("$ (.venv) pip install -r requirements.txt\nERROR", py));
+  assert.ok(!logIsStale("", py));
 });

@@ -47,7 +47,7 @@ const formatHistory = (history) =>
     })
     .join("\n");
 
-export const buildAutofixPrompt = ({ repo, commands, log, round, history = [] }) =>
+export const buildAutofixPrompt = ({ repo, commands, log, round, history = [], facts = [], stale = false }) =>
   [
     "Je bent een nuchtere Windows-devops-hulp in de app Repo Notebook. Een GitHub-repo installeren of starten faalde.",
     "Jouw taak: stel PowerShell-commando's voor die het probleem OPLOSSEN. De gebruiker keurt elk commando goed; daarna probeert de app automatisch opnieuw.",
@@ -65,6 +65,9 @@ export const buildAutofixPrompt = ({ repo, commands, log, round, history = [] })
     commands
       ? `Gedetecteerde commando's van de app: install = ${commands.install?.label || "-"} | start = ${commands.start?.label || "-"}`
       : "De repo is (nog) niet gekloond.",
+    ...facts,
+    stale ? "LET OP: de fout in de log komt van een ouder commando dan wat de app nu kiest. Waarschijnlijk is ze al opgelost: geef dan geen commando's, en zet retry op install." : "",
+    "- Verkeerde Python-versie in .venv: maak hem opnieuw met `py -3.X -m venv --clear .venv` (X = een geïnstalleerde versie die aan de eis voldoet).",
     repo.lastError ? `Laatste fout (${repo.lastError.op}): ${repo.lastError.message}` : "",
     `Poging ${round} van ${AUTOFIX_MAX_ROUNDS}.`,
     history.length ? `Al geprobeerd in eerdere rondes (herhaal wat mislukte niet blind):\n${formatHistory(history)}` : "",

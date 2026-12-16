@@ -95,6 +95,38 @@ export const goImageFor = (goMod) => {
   return match ? `golang:${match[1]}.${match[2]}` : "golang:1";
 };
 
+// Feiten over de omgeving voor de AI-diagnose en AI-autofix, zodat die niet
+// gokt naar Python-versies of Go-pakketten. Pure functie → testbaar.
+export const describeRuntime = ({ commands, installed = [], venvVersion = null } = {}) => {
+  if (!commands) return [];
+  const lines = [`Runtime: ${commands.type || "onbekend"}.`];
+  if (commands.type === "Python") {
+    lines.push(`Python-eis van de repo: ${commands.pythonSpec || "geen (requires-python/.python-version ontbreekt)"}.`);
+    if (installed.length) lines.push(`Geïnstalleerde Pythons (py -0p): ${installed.map(item => item.tag).join(", ")}.`);
+    if (venvVersion) lines.push(`Huidige .venv draait op Python ${venvVersion.join(".")}.`);
+    lines.push("De app kiest zelf een passende Python via de py-launcher en bouwt een .venv met de verkeerde versie opnieuw op (--clear).");
+    if (commands.installBlocked) lines.push(`Blokkade: ${commands.installBlocked}`);
+  }
+  if (commands.type === "Go" && commands.goPackage) lines.push(`Go main-package: ${commands.goPackage}.`);
+  if (commands.type === "Node" && commands.install?.cmd) lines.push(`Package manager: ${commands.install.cmd}${commands.install.cmd === "yarn" ? " (via npm exec yarn@1; yarn hoeft niet globaal geïnstalleerd)" : ""}.`);
+  if (commands.startReason) lines.push(`Opmerking: ${commands.startReason}`);
+  return lines;
+};
+
+// Komt het laatste commando in de log niet overeen met wat de app nu kiest,
+// dan is de fout in de log waarschijnlijk van een oudere detectie.
+export const logIsStale = (log, commands) => {
+  const ran = [...String(log || "").matchAll(/^\$ (.+)$/gm)].map(match => match[1].trim());
+  if (!ran.length || !commands) return false;
+  const current = [
+    ...(commands.install?.steps || [commands.install]).filter(Boolean).map(step => step.label),
+    commands.install?.label,
+    commands.start?.label
+  ].filter(Boolean);
+  const last = ran[ran.length - 1];
+  return !last.startsWith("[AI-fix]") && !current.includes(last);
+};
+
 // --- Node vs Go ---
 // Een package.json naast go.mod is vaak een SDK-generator of tooling (bv.
 // CasaOS). Zonder dev-script en zonder frontend-tooling is het een Go-app.

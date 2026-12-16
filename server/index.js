@@ -1,7 +1,7 @@
 import { nodePlan } from "./node-plan.js";
 import { packageRuntime } from "./package-runtime.js";
 import {
-  goImageFor, goMainPackage, packageJsonIsSidecar, parsePyLauncher, pickPython,
+  describeRuntime, goImageFor, goMainPackage, logIsStale, packageJsonIsSidecar, parsePyLauncher, pickPython,
   pythonImageFor, requiresPythonFrom, satisfiesPython, venvVersionFrom
 } from "./runtime-detect.js";
 import express from "express";
@@ -462,6 +462,12 @@ const findGoMainFiles = async (target) => {
   await walk("", 0);
   return found;
 };
+
+const runtimeFacts = async (target, commands) => describeRuntime({
+  commands,
+  installed: commands?.type === "Python" ? await installedPythons() : [],
+  venvVersion: venvVersionFrom(await readText(path.join(target, ".venv", "pyvenv.cfg")))
+});
 
 const goPlan = async (target) => {
   const pkgPath = await goMainPackage(await findGoMainFiles(target), path.basename(target));
@@ -1703,10 +1709,15 @@ app.post("/api/notebook/:owner/:repo/diagnose", async (req, res) => {
     if (!log.trim() && !repo.lastError) return res.status(400).json({ error: "Geen runlog of fout om te onderzoeken." });
 
     let commands = null;
+    let facts = [];
     try {
       const target = cloneTarget(repo);
-      if (await fileExists(target)) commands = await detectRuntime(target);
+      if (await fileExists(target)) {
+        commands = await detectRuntime(target);
+        facts = await runtimeFacts(target, commands);
+      }
     } catch {}
+    const stale = logIsStale(log, commands);
 
     const prompt = [
       "Je bent een nuchtere Windows-devops-hulp. Een lokale app (Repo Notebook) probeerde een GitHub-repo te installeren of starten en dat faalde.",
@@ -1714,6 +1725,8 @@ app.post("/api/notebook/:owner/:repo/diagnose", async (req, res) => {
       commands
         ? `Gedetecteerde commando's: install = ${commands.install?.label || "-"} | start = ${commands.start?.label || "-"}`
         : "De repo is (nog) niet gekloond.",
+      ...facts,
+      stale ? "LET OP: de fout in de log komt van een ouder commando dan wat de app nu kiest. Zeg dan eerst: waarschijnlijk al opgelost, probeer Installeren opnieuw." : "",
       repo.lastError ? `Laatst geregistreerde fout (${repo.lastError.op}, ${repo.lastError.at}): ${repo.lastError.message}` : "",
       "Runlog (staart, oudste eerst):",
       "```",
@@ -1763,11 +1776,14 @@ app.post("/api/notebook/:owner/:repo/autofix/plan", async (req, res) => {
     if (!log.trim() && !repo.lastError) return res.status(400).json({ error: "Geen fout of runlog om te fixen." });
 
     let commands = null;
+    let facts = [];
     try {
       commands = await detectRuntime(target);
+      facts = await runtimeFacts(target, commands);
     } catch {}
+    const stale = logIsStale(log, commands);
 
-    const result = await callAi(buildAutofixPrompt({ repo, commands, log, round, history }), { json: true, maxTokens: 900 });
+    const result = await callAi(buildAutofixPrompt({ repo, commands, log, round, history, facts, stale }), { json: true, maxTokens: 900 });
     if (!result.available) return res.status(503).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
     const fallbackRetry = repo.lastError?.op === "install" ? "install" : "start";
     const plan = {
