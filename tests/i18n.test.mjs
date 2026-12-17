@@ -47,3 +47,17 @@ test('locale preference survives module reload and disabled browser storage', as
   assert.equal(blocked.getLocale(), 'nl');
   delete globalThis.localStorage;
 });
+
+test('every literal t("...") in the UI has an English translation', async () => {
+  const fs = await import('node:fs');
+  const english = new Set(Object.values(messages));
+  const missing = [];
+  for (const file of fs.readdirSync(new URL('../src/', import.meta.url)).filter(name => /\.jsx?$/.test(name))) {
+    const source = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+    for (const match of source.matchAll(/\bt\(\s*"((?:[^"\\]|\\.)*)"/g)) {
+      const key = JSON.parse(`"${match[1]}"`);
+      if (!Object.hasOwn(messages, key) && !english.has(key)) missing.push(`${file}: ${key}`);
+    }
+  }
+  assert.deepEqual(missing, []);
+});

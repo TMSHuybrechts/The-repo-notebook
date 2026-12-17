@@ -1,3 +1,9 @@
+import { nodePlan } from "./node-plan.js";
+import { packageRuntime } from "./package-runtime.js";
+import {
+  describeRuntime, goImageFor, goMainPackage, packageJsonIsSidecar, staleNote, parsePyLauncher, pickPython,
+  pythonImageFor, requiresPythonFrom, satisfiesPython, venvVersionFrom
+} from "./runtime-detect.js";
 import express from "express";
 import fs from "node:fs/promises";
 import { createReadStream, readFileSync, unlinkSync, existsSync } from "node:fs";
@@ -7,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { buildGraph } from "./graph.js";
 import { buildSuggestions, tasteQueries } from "./suggest.js";
+import { AUTOFIX_MAX_ROUNDS, buildAutofixPrompt, parseAutofixPlan, validateCommand } from "./autofix.js";
 import { createRepoNotebookMcpServer, MCP_VERSION } from "../mcp/server.js";
 import { normalizeLocale, translate } from "../shared/i18n.js";
 
@@ -141,17 +148,44 @@ const resolveNpmCli = () => {
   return npmCliCache;
 };
 
-const commandSpec = (cmd, args) => {
-  // De Electron-schil draait de server met NODE_ENV=production,
-  // ELECTRON_RUN_AS_NODE=1 en PORT=<serverpoort>. Repo-kinderen mogen die
-  // niet erven: npm slaat met NODE_ENV=production alle devDependencies over
-  // (vite ontbreekt dan), dev-servers starten "in productie" en een geërfde
-  // PORT laat een repo op de poort van Repo Notebook zelf proberen draaien.
+// De Electron-schil draait de server met NODE_ENV=production,
+// ELECTRON_RUN_AS_NODE=1 en PORT=<serverpoort>. Repo-kinderen mogen die
+// niet erven: npm slaat met NODE_ENV=production alle devDependencies over
+// (vite ontbreekt dan), dev-servers starten "in productie" en een geërfde
+// PORT laat een repo op de poort van Repo Notebook zelf proberen draaien.
+const childEnv = () => {
   const env = { ...process.env };
   delete env.NODE_ENV;
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.PORT;
   delete env.HOST;
+  return env;
+};
+
+const commandSpec = (cmd, args) => {
+  const env = childEnv();
+  if (cmd === "pnpm" && process.platform === "win32") {
+    const dirs = (process.env.PATH || "").split(path.delimiter).filter(dir => path.isAbsolute(dir));
+    for (const dir of dirs) {
+      const exe = path.join(dir, "pnpm.exe");
+      if (existsSync(exe)) return { cmd: exe, args, env };
+      const cli = ["pnpm/bin/pnpm.mjs", "pnpm/bin/pnpm.cjs", "corepack/dist/pnpm.js"]
+        .map(file => path.join(dir, "node_modules", file)).find(file => existsSync(file));
+      if (cli) {
+        const node = dirs.map(dir => path.join(dir, "node.exe")).find(file => existsSync(file));
+        if (!node) throw new Error("Node.js ontbreekt op PATH voor pnpm.");
+        return { cmd: node, args: [cli, ...args], env };
+      }
+    }
+    throw new Error("Dit project gebruikt pnpm, maar Repo Notebook vindt pnpm niet op PATH.");
+  }
+  // yarn staat zelden op PATH (en corepack zit niet meer in Node 25+). Via
+  // `npm exec` draait een vaste yarn 1; die zet zelf een yarn-shim op PATH
+  // voor scripts die intern weer "yarn …" aanroepen, en volgt een yarnPath
+  // uit .yarnrc(.yml) voor Berry-repos.
+  if (cmd === "yarn") {
+    return commandSpec("npm", ["exec", "--yes", "--package=yarn@1.22.22", "--", "yarn", ...args]);
+  }
   if (cmd === "npm") {
     if (process.env.npm_execpath) {
       // process.execPath kan Electron zijn; enkel dat kind heeft de vlag
@@ -386,17 +420,104 @@ const tailLog = async (repo) => {
   }
 };
 
-const detectRuntime = async (target) => {
+const readText = (file) => fs.readFile(file, "utf8").catch(() => "");
+
+// Welke Pythons staan er? Via de Windows py-launcher; kort gecachet omdat
+// runtimeFor bij elke UI-refresh detectRuntime aanroept.
+let pyLauncherCache = { at: 0, list: [] };
+const installedPythons = async () => {
+  if (process.platform !== "win32") return [];
+  if (Date.now() - pyLauncherCache.at < 60000) return pyLauncherCache.list;
+  const result = await runQuick("py", ["-0p"], 6000);
+  pyLauncherCache = { at: Date.now(), list: result.ok ? parsePyLauncher(result.out) : [] };
+  return pyLauncherCache.list;
+};
+
+const pythonSpecFor = async (target) => requiresPythonFrom({
+  pyproject: await readText(path.join(target, "pyproject.toml")),
+  pythonVersionFile: await readText(path.join(target, ".python-version"))
+});
+
+// Zoek .go-bestanden met "package main" (max. 3 mappen diep).
+const GO_SKIP = new Set([".git", "vendor", "node_modules", "testdata", "third_party", "examples", "example"]);
+const findGoMainFiles = async (target) => {
+  const found = [];
+  const walk = async (rel, depth) => {
+    let entries;
+    try {
+      entries = await fs.readdir(path.join(target, rel), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (depth < 3 && !GO_SKIP.has(entry.name) && !entry.name.startsWith(".")) await walk(relPath, depth + 1);
+      } else if (entry.name.endsWith(".go") && !entry.name.endsWith("_test.go")) {
+        const head = (await readText(path.join(target, relPath))).slice(0, 4000);
+        if (/^package\s+main\b/m.test(head)) found.push(relPath);
+      }
+    }
+  };
+  await walk("", 0);
+  return found;
+};
+
+// Lokale toolchain-versie, zodat de AI niet uit een oude containerlog afleidt
+// welke Go/Node er op de pc staat.
+const TOOL_VERSION = { Go: ["go", ["version"]], Node: ["node", ["-v"]], Rust: ["cargo", ["--version"]] };
+const runtimeFacts = async (target, commands) => {
+  const lines = describeRuntime({
+    commands,
+    installed: commands?.type === "Python" ? await installedPythons() : [],
+    venvVersion: venvVersionFrom(await readText(path.join(target, ".venv", "pyvenv.cfg")))
+  });
+  const tool = TOOL_VERSION[commands?.type];
+  if (tool) {
+    const result = await runQuick(tool[0], tool[1], 6000);
+    lines.push(result.ok ? `Lokaal geïnstalleerd: ${result.out.trim().split(/\r?\n/)[0]}.` : `${tool[0]} staat niet op PATH van deze pc.`);
+  }
+  if (commands?.type === "Go") {
+    const goMod = await readText(path.join(target, "go.mod"));
+    const want = /^\s*go\s+([\d.]+)/m.exec(goMod)?.[1];
+    if (want) lines.push(`go.mod vraagt Go ${want}; nieuwere lokale Go is prima (GOTOOLCHAIN haalt zo nodig zelf de juiste).`);
+  }
+  return lines;
+};
+
+const goPlan = async (target) => {
+  const pkgPath = await goMainPackage(await findGoMainFiles(target), path.basename(target));
+  const runArgs = ["run", pkgPath || "."];
+  return {
+    type: "Go",
+    install: { cmd: "go", args: ["mod", "download"], label: "go mod download" },
+    start: pkgPath ? { cmd: "go", args: runArgs, label: `go ${runArgs.join(" ")}` } : null,
+    startReason: pkgPath ? "" : "Geen Go main-package gevonden (geen main.go in de root of onder cmd/).",
+    goPackage: pkgPath || "."
+  };
+};
+
+const detectRuntime = async (target, windows = process.platform === "win32") => {
   const pkgPath = path.join(target, "package.json");
+  const hasGoMod = await fileExists(path.join(target, "go.mod"));
   if (await fileExists(pkgPath)) {
-    const pkg = JSON.parse(await fs.readFile(pkgPath, "utf8"));
-    const scripts = pkg.scripts || {};
-    const script = scripts.dev ? "dev" : scripts.start ? "start" : scripts.serve ? "serve" : scripts.preview ? "preview" : "";
-    return {
-      type: "Node",
-      install: { cmd: "npm", args: ["install"], label: "npm install" },
-      start: script ? { cmd: "npm", args: script === "start" ? ["start"] : ["run", script], label: script === "start" ? "npm start" : `npm run ${script}` } : null
-    };
+    const plan = await packageRuntime(pkgPath, async pkg => ({
+      pkg,
+      plan: nodePlan(
+        pkg,
+        !pkg.packageManager && await fileExists(path.join(target, "pnpm-lock.yaml")),
+        windows,
+        !pkg.packageManager && await fileExists(path.join(target, "yarn.lock"))
+      )
+    }));
+    if (!plan.pkg) return plan;
+    // Go-app met een losse package.json ernaast (SDK-generator, tooling):
+    // dan is Go de echte runtime.
+    if (hasGoMod && packageJsonIsSidecar(plan.pkg)) {
+      const go = await goPlan(target);
+      if (go.start) return go;
+    }
+    return plan.plan;
   }
 
   // Python installs go into a venv inside the clone — never the global
@@ -405,13 +526,32 @@ const detectRuntime = async (target) => {
     ? path.join(target, ".venv", "Scripts", "python.exe")
     : path.join(target, ".venv", "bin", "python");
   const pythonPlan = async (installArgs, installLabel) => {
-    const hasVenv = await fileExists(venvPy);
+    const spec = await pythonSpecFor(target);
+    const venvVersion = venvVersionFrom(await readText(path.join(target, ".venv", "pyvenv.cfg")));
+    const venvOk = (await fileExists(venvPy)) && (!venvVersion || satisfiesPython(venvVersion, spec));
+    const picked = pickPython(await installedPythons(), spec);
+    // Een bestaande venv met de verkeerde Python (bv. 3.11 terwijl de repo
+    // >=3.12 eist) wordt met --clear opnieuw opgebouwd; die map is van ons.
+    const venvArgs = ["-m", "venv", ...(venvVersion && !venvOk ? ["--clear"] : []), ".venv"];
+    const creator = picked
+      ? { cmd: "py", args: [`-${picked.tag}`, ...venvArgs], label: `py -${picked.tag} ${venvArgs.join(" ")}` }
+      : { cmd: process.platform === "win32" ? "python" : "python3", args: venvArgs, label: `python ${venvArgs.join(" ")}` };
     const steps = [];
-    if (!hasVenv) steps.push({ cmd: "python", args: ["-m", "venv", ".venv"], label: "python -m venv .venv" });
+    if (!venvOk) steps.push(creator);
     steps.push({ cmd: venvPy, args: ["-m", "pip", "install", ...installArgs], label: `(.venv) pip install ${installLabel}` });
+    const why = spec ? ` (repo vraagt Python ${spec})` : "";
     return {
-      hasVenv,
-      install: { steps, label: hasVenv ? `(.venv) pip install ${installLabel}` : `venv aanmaken + pip install ${installLabel}` }
+      hasVenv: venvOk,
+      spec,
+      install: {
+        steps,
+        label: venvOk
+          ? `(.venv) pip install ${installLabel}`
+          : `venv aanmaken met ${picked ? `Python ${picked.tag}` : "python"}${why} + pip install ${installLabel}`
+      },
+      warning: spec && !picked && process.platform === "win32"
+        ? `Deze repo vraagt Python ${spec}, maar die versie staat niet op deze pc (py -0p). Installeer ze eerst.`
+        : ""
     };
   };
 
@@ -427,6 +567,8 @@ const detectRuntime = async (target) => {
     return {
       type: "Python",
       install: plan.install,
+      installBlocked: plan.warning,
+      pythonSpec: plan.spec,
       start: pyEntry
         ? plan.hasVenv
           ? { cmd: venvPy, args: [pyEntry], label: `(.venv) python ${pyEntry}` }
@@ -440,6 +582,8 @@ const detectRuntime = async (target) => {
     return {
       type: "Python",
       install: plan.install,
+      installBlocked: plan.warning,
+      pythonSpec: plan.spec,
       start: null
     };
   }
@@ -452,13 +596,7 @@ const detectRuntime = async (target) => {
     };
   }
 
-  if (await fileExists(path.join(target, "go.mod"))) {
-    return {
-      type: "Go",
-      install: { cmd: "go", args: ["mod", "download"], label: "go mod download" },
-      start: { cmd: "go", args: ["run", "."], label: "go run ." }
-    };
-  }
+  if (hasGoMod) return goPlan(target);
 
   if (
     (await fileExists(path.join(target, "docker-compose.yml"))) ||
@@ -1004,20 +1142,24 @@ app.post("/api/docker/stop", async (_req, res) => {
 // container (install is het echte risicomoment). Named volumes houden
 // node_modules/pip-cache gescheiden van de host én versnellen herstarts.
 const containerPlan = async (repo, target) => {
-  const commands = await detectRuntime(target);
+  const commands = await detectRuntime(target, false);
   if (commands.type === "Docker Compose") {
     return { command: { cmd: "docker", args: ["compose", "up"], label: "docker compose up" } };
   }
-  const image = CONTAINER_IMAGES[commands.type];
+  let image = CONTAINER_IMAGES[commands.type];
   if (!image) return { error: `Containermodus ondersteunt nog geen ${commands.type}-repos.` };
+  // Image volgt wat de repo vraagt i.p.v. een vaste versie (golang:1.23
+  // faalde op go.mod "go 1.26").
+  if (commands.type === "Go") image = goImageFor(await readText(path.join(target, "go.mod")));
+  if (commands.type === "Python") image = pythonImageFor(commands.pythonSpec);
 
   const name = containerName(repo);
   const port = String(repo.containerPort || repo.lastPort || "").trim();
   const inner = [];
   if (commands.type === "Node") {
-    const script = commands.start?.label?.replace(/^npm /, "") || "";
-    if (!script) return { error: "Geen startcommando gedetecteerd." };
-    inner.push("npm install", `npm ${script}`);
+    if (!commands.start) return { error: "Geen startcommando gedetecteerd." };
+    const prefix = ["pnpm", "yarn"].includes(commands.install.cmd) ? "corepack " : "";
+    inner.push(prefix + commands.install.label, prefix + commands.start.label);
   } else if (commands.type === "Python") {
     const hasReq = await fileExists(path.join(target, "requirements.txt"));
     inner.push(hasReq ? "pip install -r requirements.txt" : "pip install -e .");
@@ -1025,7 +1167,8 @@ const containerPlan = async (repo, target) => {
     if (!entry || !/\.py$/.test(entry)) return { error: "Geen Python-startbestand (main/app/server.py) gevonden." };
     inner.push(`python ${entry}`);
   } else if (commands.type === "Go") {
-    inner.push("go run .");
+    if (!commands.start) return { error: commands.startReason || "Geen Go main-package gevonden." };
+    inner.push(`go run ${commands.goPackage}`);
   } else if (commands.type === "Rust") {
     inner.push("cargo run");
   }
@@ -1120,7 +1263,7 @@ app.get("/api/runtimes", async (_req, res) => {
     for (const repo of store.repos) {
       const target = cloneTarget(repo);
       if (!(await fileExists(target))) continue;
-      const commands = await detectRuntime(target);
+      const commands = await detectRuntime(target, !repo.containerMode && process.platform === "win32");
       const run = running.get(repo.id);
       items.push({
         id: repo.id,
@@ -1133,7 +1276,7 @@ app.get("/api/runtimes", async (_req, res) => {
         localPath: target,
         type: commands.type,
         canStart: Boolean(commands.start),
-        startLabel: commands.start?.label || "",
+        startLabel: commands.start?.label || commands.startReason || "",
         installLabel: commands.install?.label || "",
         installStatus: repo.installStatus || "",
         installedAt: repo.installedAt || "",
@@ -1265,7 +1408,8 @@ app.post("/api/notebook/:owner/:repo/install", async (req, res) => {
     if (!(await fileExists(target))) return res.status(404).json({ error: "Repository is not cloned yet." });
 
     const commands = await detectRuntime(target);
-    if (!commands.install) return res.status(400).json({ error: "No install command detected." });
+    if (!commands.install) return res.status(400).json({ error: commands.startReason || "No install command detected." });
+    if (commands.installBlocked) throw new Error(commands.installBlocked);
     for (const step of commands.install.steps || [commands.install]) {
       await runCommand(repo, target, step);
     }
@@ -1288,7 +1432,7 @@ app.post("/api/notebook/:owner/:repo/start", async (req, res) => {
     const target = cloneTarget(repo);
     if (!(await fileExists(target))) return res.status(404).json({ error: "Repository is not cloned yet." });
     const commands = await detectRuntime(target);
-    if (!commands.start) return res.status(400).json({ error: "No start command detected." });
+    if (!commands.start) return res.status(400).json({ error: commands.startReason || "No start command detected." });
 
     // Port guard: warn (niet blokkeren) als een andere draaiende repo de
     // laatst bekende poort van deze repo al bezet.
@@ -1303,7 +1447,7 @@ app.post("/api/notebook/:owner/:repo/start", async (req, res) => {
     }
 
     const started = await startCommand(repo, target, commands.start);
-    const updated = await patchRepo(repo, { lastStartCommand: commands.start.label, lastStartedAt: started.startedAt, lastError: null, lastDiagnosis: null });
+    const updated = await patchRepo(repo, { lastStartCommand: commands.start.label, lastStartedAt: started.startedAt, lastError: null, lastDiagnosis: null, lastAutofix: null });
     res.json({ status: "started", pid: started.pid, portWarning, repo: updated, runtime: await runtimeFor(updated) });
   } catch (error) {
     if (repo) await noteFailure(repo, "start", error.message);
@@ -1370,62 +1514,182 @@ const ollamaModels = async () => {
   }
 };
 
-const resolveAi = async () => {
-  const forced = (process.env.RN_AI_PROVIDER || "").toLowerCase();
-  const hasAnthropic = Boolean(process.env.ANTHROPIC_API_KEY);
-  const hasOpenai = Boolean(process.env.OPENAI_API_KEY);
-  if (forced === "anthropic") return { provider: "anthropic", available: hasAnthropic };
-  if (forced === "openai") return { provider: "openai", available: hasOpenai };
-  if (forced === "ollama") {
-    const models = await ollamaModels();
-    return { provider: "ollama", available: Array.isArray(models) && models.length > 0, models: models || [] };
+// --- AI-keuzemenu: provider + model per provider + doorval, bewaard in de
+// datamap zodat het een app-instelling is i.p.v. omgevingsvariabelen.
+// Volgorde van voorrang: instelling in de app > RN_<PROVIDER>_MODEL >
+// RN_AI_PROVIDER/RN_AI_MODEL (oud) > ingebouwde standaard. ---
+const AI_PROVIDERS = ["ollama", "anthropic", "openai"];
+const AI_DEFAULT_MODELS = { anthropic: "claude-opus-5-5", openai: "gpt-4o-mini" };
+const aiSettingsPath = path.join(dataDir, "ai-settings.json");
+const AI_SETTINGS_DEFAULT = { provider: "auto", fallback: true, models: { ollama: "", anthropic: "", openai: "" } };
+
+const readAiSettings = async () => {
+  try {
+    const raw = JSON.parse(await fs.readFile(aiSettingsPath, "utf8"));
+    return {
+      provider: ["auto", ...AI_PROVIDERS].includes(raw.provider) ? raw.provider : "auto",
+      fallback: raw.fallback !== false,
+      models: Object.fromEntries(AI_PROVIDERS.map((p) => [p, typeof raw.models?.[p] === "string" ? raw.models[p] : ""]))
+    };
+  } catch {
+    return structuredClone(AI_SETTINGS_DEFAULT);
   }
-  // auto: prefer a running local Ollama (free), then a configured key
-  const models = await ollamaModels();
-  if (Array.isArray(models) && models.length) return { provider: "ollama", available: true, models };
-  if (hasAnthropic) return { provider: "anthropic", available: true };
-  if (hasOpenai) return { provider: "openai", available: true };
-  return { provider: "ollama", available: false, models: [] };
 };
 
-const callAi = async (prompt) => {
-  const ai = await resolveAi();
-  if (!ai.available) return { available: false, provider: ai.provider };
+const writeAiSettings = async (input) => {
+  const provider = ["auto", ...AI_PROVIDERS].includes(input?.provider) ? input.provider : "auto";
+  const models = Object.fromEntries(
+    AI_PROVIDERS.map((p) => {
+      const value = String(input?.models?.[p] ?? "").trim();
+      if (value.length > 200 || /[\s"'`<>]/.test(value)) throw new Error(`Ongeldige modelnaam voor ${p}.`);
+      return [p, value];
+    })
+  );
+  const settings = { provider, fallback: input?.fallback !== false, models };
+  await fs.mkdir(dataDir, { recursive: true });
+  const tmp = `${aiSettingsPath}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(settings, null, 2));
+  await fs.rename(tmp, aiSettingsPath);
+  return settings;
+};
 
-  if (ai.provider === "ollama") {
-    // Prefer a genuinely local model over any ":cloud" entry (those can bill).
-    const model = process.env.RN_AI_MODEL || (ai.models || []).find((m) => !/:cloud$/i.test(m)) || ai.models?.[0] || "llama3.2";
-    const res = await fetch(`${ollamaHost()}/api/chat`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model, stream: false, options: { temperature: 0.4 }, messages: [{ role: "user", content: prompt }] }),
-      signal: AbortSignal.timeout(120000)
-    });
-    if (!res.ok) throw new Error(`Ollama-fout (${res.status}). Model '${model}' beschikbaar?`);
-    const data = await res.json();
-    return { available: true, provider: "ollama", model, text: (data.message?.content || "").trim() };
+const resolveAi = async () => {
+  const [first] = await aiCandidates();
+  if (first) return { provider: first.provider, available: true, models: first.models || [] };
+  const settings = await readAiSettings();
+  return { provider: settings.provider === "auto" ? "ollama" : settings.provider, available: false, models: [] };
+};
+
+// Model per provider: RN_OLLAMA_MODEL / RN_ANTHROPIC_MODEL / RN_OPENAI_MODEL.
+// RN_AI_MODEL geldt enkel nog voor een geforceerde provider (RN_AI_PROVIDER),
+// anders zou een doorval een Ollama-modelnaam naar OpenAI sturen.
+const modelFor = (provider, settings) => {
+  if (settings?.models?.[provider]) return settings.models[provider];
+  const specific = process.env[`RN_${provider.toUpperCase()}_MODEL`];
+  if (specific) return specific;
+  const forced = (process.env.RN_AI_PROVIDER || "").toLowerCase();
+  return forced === provider ? process.env.RN_AI_MODEL || "" : "";
+};
+
+const PAID_PROVIDERS = new Set(["anthropic", "openai"]);
+
+// Beide API's sturen {error: {message}} terug; toon enkel die zin.
+const apiErrorText = async (res) => {
+  const raw = await res.text().catch(() => "");
+  try {
+    return String(JSON.parse(raw).error?.message || raw).slice(0, 160);
+  } catch {
+    return raw.slice(0, 160);
   }
+};
 
-  if (ai.provider === "anthropic") {
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-      body: JSON.stringify({ model: process.env.RN_AI_MODEL || "claude-3-5-haiku-latest", max_tokens: 500, messages: [{ role: "user", content: prompt }] })
-    });
-    if (!res.ok) throw new Error(`Anthropic-fout (${res.status}). ${(await res.text().catch(() => "")).slice(0, 150)}`);
-    const data = await res.json();
-    return { available: true, provider: "anthropic", model: process.env.RN_AI_MODEL || "claude-3-5-haiku-latest", text: (data.content?.[0]?.text || "").trim() };
-  }
+const askOllama = async (prompt, opts, models, settings) => {
+  // Prefer a genuinely local model over any ":cloud" entry (those can bill).
+  const model = modelFor("ollama", settings) || models.find((m) => !/:cloud$/i.test(m)) || models[0] || "llama3.2";
+  const res = await fetch(`${ollamaHost()}/api/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      stream: false,
+      ...(opts.json ? { format: "json" } : {}),
+      options: { temperature: opts.json ? 0.2 : 0.4 },
+      messages: [{ role: "user", content: prompt }]
+    }),
+    signal: AbortSignal.timeout(180000)
+  });
+  if (!res.ok) throw new Error(`Ollama-fout (${res.status}). Model '${model}' beschikbaar?`);
+  const data = await res.json();
+  return { model, text: (data.message?.content || "").trim() };
+};
 
+const askAnthropic = async (prompt, opts, settings) => {
+  // Huidige modellen denken altijd (adaptive): effort laag houden voor korte
+  // antwoorden, en ruimte laten zodat het denken het antwoord niet afkapt.
+  // Het eerste content-blok is dan een thinking-blok, dus tekstblokken zoeken.
+  const model = modelFor("anthropic", settings) || AI_DEFAULT_MODELS.anthropic;
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      max_tokens: Math.max(opts.maxTokens, 4000),
+      output_config: { effort: "low" },
+      messages: [{ role: "user", content: prompt }]
+    }),
+    signal: AbortSignal.timeout(120000)
+  });
+  if (!res.ok) throw new Error(`Anthropic-fout (${res.status}): ${await apiErrorText(res)}`);
+  const data = await res.json();
+  if (data.stop_reason === "refusal") throw new Error("Anthropic weigerde dit verzoek.");
+  const text = (data.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
+  return { model, text: text.trim() };
+};
+
+const askOpenai = async (prompt, opts, settings) => {
+  const model = modelFor("openai", settings) || AI_DEFAULT_MODELS.openai;
   const base = (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
   const res = await fetch(`${base}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "content-type": "application/json" },
-    body: JSON.stringify({ model: process.env.RN_AI_MODEL || "gpt-4o-mini", max_tokens: 500, messages: [{ role: "user", content: prompt }] })
+    body: JSON.stringify({
+      model,
+      max_tokens: opts.maxTokens,
+      ...(opts.json ? { response_format: { type: "json_object" } } : {}),
+      messages: [{ role: "user", content: prompt }]
+    }),
+    signal: AbortSignal.timeout(120000)
   });
-  if (!res.ok) throw new Error(`OpenAI-fout (${res.status}). ${(await res.text().catch(() => "")).slice(0, 150)}`);
+  if (!res.ok) throw new Error(`OpenAI-fout (${res.status}): ${await apiErrorText(res)}`);
   const data = await res.json();
-  return { available: true, provider: "openai", model: process.env.RN_AI_MODEL || "gpt-4o-mini", text: (data.choices?.[0]?.message?.content || "").trim() };
+  return { model, text: (data.choices?.[0]?.message?.content || "").trim() };
+};
+
+// Alle bruikbare providers in voorkeursvolgorde. "auto" = lokale Ollama
+// (gratis), dan Anthropic, dan OpenAI. Een gekozen provider komt eerst; met
+// doorval aan volgen de andere als reserve, anders staat hij alleen.
+const aiCandidates = async () => {
+  const settings = await readAiSettings();
+  const envForced = (process.env.RN_AI_PROVIDER || "").toLowerCase();
+  const chosen = settings.provider !== "auto" ? settings.provider : AI_PROVIDERS.includes(envForced) ? envForced : "";
+  const order = chosen ? [chosen, ...(settings.fallback ? AI_PROVIDERS.filter((p) => p !== chosen) : [])] : AI_PROVIDERS;
+  const list = [];
+  for (const provider of order) {
+    if (provider === "ollama") {
+      const models = await ollamaModels();
+      if (Array.isArray(models) && models.length) list.push({ provider, models, settings });
+    } else if (provider === "anthropic" && process.env.ANTHROPIC_API_KEY) {
+      list.push({ provider, settings });
+    } else if (provider === "openai" && process.env.OPENAI_API_KEY) {
+      list.push({ provider, settings });
+    }
+  }
+  return list;
+};
+
+// opts.json vraagt geldige JSON; opts.maxTokens geeft ruimte voor langere
+// antwoorden; opts.freeOnly laat enkel Ollama toe (bulk mag niet stilletjes
+// betalen). Faalt een provider (krediet op, model weg, netwerk), dan probeert
+// callAi de volgende en meldt via fallbackFrom welke er faalden.
+const callAi = async (prompt, opts = {}) => {
+  const request = { json: Boolean(opts.json), maxTokens: opts.maxTokens || 500 };
+  const candidates = (await aiCandidates()).filter((item) => !opts.freeOnly || !PAID_PROVIDERS.has(item.provider));
+  if (!candidates.length) return { available: false, provider: "ollama" };
+  const failures = [];
+  for (const candidate of candidates) {
+    try {
+      const answer =
+        candidate.provider === "ollama"
+          ? await askOllama(prompt, request, candidate.models, candidate.settings)
+          : candidate.provider === "anthropic"
+            ? await askAnthropic(prompt, request, candidate.settings)
+            : await askOpenai(prompt, request, candidate.settings);
+      return { available: true, provider: candidate.provider, ...answer, fallbackFrom: failures };
+    } catch (error) {
+      failures.push({ provider: candidate.provider, error: error.message });
+    }
+  }
+  throw new Error(`Geen enkele AI lukte — ${failures.map((item) => `${item.provider}: ${item.error}`).join(" | ")}`);
 };
 
 // --- Fouten-logboek: alle repos met een blijvende lastError, nieuwste eerst ---
@@ -1461,17 +1725,22 @@ app.post("/api/notebook/:owner/:repo/diagnose", async (req, res) => {
     if (!log.trim() && !repo.lastError) return res.status(400).json({ error: "Geen runlog of fout om te onderzoeken." });
 
     let commands = null;
+    let facts = [];
     try {
       const target = cloneTarget(repo);
-      if (await fileExists(target)) commands = await detectRuntime(target);
+      if (await fileExists(target)) {
+        commands = await detectRuntime(target);
+        facts = await runtimeFacts(target, commands);
+      }
     } catch {}
-
     const prompt = [
       "Je bent een nuchtere Windows-devops-hulp. Een lokale app (Repo Notebook) probeerde een GitHub-repo te installeren of starten en dat faalde.",
+      staleNote(log, commands),
       `Repo: ${repo.fullName} (${repo.language || "onbekende taal"})`,
       commands
         ? `Gedetecteerde commando's: install = ${commands.install?.label || "-"} | start = ${commands.start?.label || "-"}`
         : "De repo is (nog) niet gekloond.",
+      ...facts,
       repo.lastError ? `Laatst geregistreerde fout (${repo.lastError.op}, ${repo.lastError.at}): ${repo.lastError.message}` : "",
       "Runlog (staart, oudste eerst):",
       "```",
@@ -1488,6 +1757,145 @@ app.post("/api/notebook/:owner/:repo/diagnose", async (req, res) => {
     const diagnosis = { at: new Date().toISOString(), provider: result.provider, model: result.model, advice: result.text };
     const updated = await patchRepo(repo, { lastDiagnosis: diagnosis });
     res.json({ diagnosis, repo: updated });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// --- AI-autofix: de AI stelt commando's voor, de gebruiker keurt ze één
+// voor één goed in de UI, daarna probeert de UI install/start opnieuw.
+// /plan voert niets uit; /run voert enkel het ene commando uit dat de
+// gebruiker net aanklikte (zelfde vertrouwen als de terminal-lade). ---
+const AUTOFIX_TIMEOUT_MS = 10 * 60 * 1000;
+const AUTOFIX_MAX_OUTPUT = 20000;
+const autofixBusy = new Set();
+
+app.post("/api/notebook/:owner/:repo/autofix/plan", async (req, res) => {
+  try {
+    const store = await readStore();
+    const repo = findRepo(store, req.params.owner, req.params.repo);
+    if (!repo) return res.status(404).json({ error: "Repository is not saved yet." });
+    const target = cloneTarget(repo);
+    if (!(await fileExists(target))) return res.status(404).json({ error: "Kloon de repo eerst." });
+
+    const round = Math.min(Math.max(Number(req.body?.round) || 1, 1), AUTOFIX_MAX_ROUNDS);
+    const history = (Array.isArray(req.body?.history) ? req.body.history : []).slice(-12).map((item) => ({
+      command: String(item?.command || "").slice(0, 1000),
+      ok: Boolean(item?.ok),
+      skipped: Boolean(item?.skipped),
+      code: Number.isFinite(item?.code) ? item.code : null,
+      output: String(item?.output || "").slice(-1000)
+    }));
+    const log = (await tailLog(repo)).slice(-4000);
+    if (!log.trim() && !repo.lastError) return res.status(400).json({ error: "Geen fout of runlog om te fixen." });
+
+    let commands = null;
+    let facts = [];
+    try {
+      commands = await detectRuntime(target);
+      facts = await runtimeFacts(target, commands);
+    } catch {}
+    const result = await callAi(buildAutofixPrompt({ repo, commands, log, round, history, facts, stale: staleNote(log, commands), locale: req.locale }), { json: true, maxTokens: 900 });
+    if (!result.available) return res.status(503).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
+    const fallbackRetry = repo.lastError?.op === "install" ? "install" : "start";
+    const plan = {
+      ...parseAutofixPlan(result.text, fallbackRetry),
+      at: new Date().toISOString(),
+      round,
+      provider: result.provider,
+      model: result.model
+    };
+    const updated = await patchRepo(repo, { lastAutofix: plan });
+    res.json({ plan, repo: updated });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+const autofixShell = (command) =>
+  process.platform === "win32"
+    ? { cmd: "powershell.exe", args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command] }
+    : { cmd: "/bin/sh", args: ["-c", command] };
+
+const killTree = (child) => {
+  if (process.platform === "win32" && child.pid) {
+    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }).on("error", () => {});
+  } else {
+    child.kill("SIGTERM");
+  }
+};
+
+const runAutofixCommand = (repo, target, command) =>
+  new Promise((resolve) => {
+    const shell = autofixShell(command);
+    let output = "";
+    let timedOut = false;
+    const collect = (chunk) => {
+      const text = chunk.toString();
+      output = (output + text).slice(-AUTOFIX_MAX_OUTPUT);
+      appendLog(repo, text).catch(() => {});
+    };
+    let child;
+    try {
+      child = spawn(shell.cmd, shell.args, {
+        cwd: target,
+        shell: false,
+        windowsHide: true,
+        // npm audit/fund/update-check doen netwerkcalls die hier minutenlang
+        // konden hangen na een geslaagde install; voor een fix zijn ze nutteloos.
+        env: {
+          ...childEnv(),
+          GIT_TERMINAL_PROMPT: "0",
+          npm_config_audit: "false",
+          npm_config_fund: "false",
+          npm_config_update_notifier: "false"
+        }
+      });
+    } catch (error) {
+      resolve({ ok: false, code: null, output: error.message });
+      return;
+    }
+    child.stdin.end();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+    }, AUTOFIX_TIMEOUT_MS);
+    child.stdout.on("data", collect);
+    child.stderr.on("data", collect);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ ok: false, code: null, output: `${output}\n${error.message}`.trim() });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) output += "\n[autofix] gestopt na 10 minuten.";
+      resolve({ ok: code === 0 && !timedOut, code, output });
+    });
+  });
+
+app.post("/api/notebook/:owner/:repo/autofix/run", async (req, res) => {
+  let repo;
+  try {
+    const store = await readStore();
+    repo = findRepo(store, req.params.owner, req.params.repo);
+    if (!repo) return res.status(404).json({ error: "Repository is not saved yet." });
+    const target = cloneTarget(repo);
+    if (!(await fileExists(target))) return res.status(404).json({ error: "Kloon de repo eerst." });
+    const command = typeof req.body?.command === "string" ? req.body.command.trim() : "";
+    const invalid = validateCommand(command);
+    if (invalid) return res.status(400).json({ error: invalid });
+    if (running.has(repo.id)) return res.status(409).json({ error: "De app van deze repo draait nog — stop hem eerst (Windows vergrendelt anders bestanden)." });
+    if (autofixBusy.has(repo.id)) return res.status(409).json({ error: "Er loopt al een fix-commando voor deze repo." });
+
+    autofixBusy.add(repo.id);
+    try {
+      await appendLog(repo, `\n\n$ [AI-fix] ${command}\n`);
+      const result = await runAutofixCommand(repo, target, command);
+      await appendLog(repo, `\n[AI-fix ${result.ok ? "ok" : `mislukt, code ${result.code ?? "?"}`}]\n`);
+      res.json({ command, ...result, output: result.output.slice(-4000) });
+    } finally {
+      autofixBusy.delete(repo.id);
+    }
   } catch (error) {
     res.status(400).json({ error: error.message });
   }
@@ -1511,6 +1919,46 @@ app.get("/api/config", async (_req, res) => {
   }
   const ai = aiStatusCache.value;
   res.json({ ai: ai.available, aiProvider: ai.provider, token: Boolean(process.env.GITHUB_TOKEN) });
+});
+
+// --- AI-keuzemenu: huidige instelling + wat er kan (lokale Ollama-modellen,
+// welke API-keys er zijn — enkel ja/nee, nooit de key zelf). ---
+app.get("/api/ai-settings", async (_req, res) => {
+  try {
+    const [settings, models] = await Promise.all([readAiSettings(), ollamaModels()]);
+    res.json({
+      settings,
+      defaults: AI_DEFAULT_MODELS,
+      ollama: { running: Array.isArray(models), models: (models || []).filter((m) => !/:cloud$/i.test(m)).sort() },
+      keys: { anthropic: Boolean(process.env.ANTHROPIC_API_KEY), openai: Boolean(process.env.OPENAI_API_KEY) },
+      active: await resolveAi().then((ai) => ({ provider: ai.provider, available: ai.available }))
+    });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+app.post("/api/ai-settings", async (req, res) => {
+  try {
+    const settings = await writeAiSettings(req.body || {});
+    aiStatusCache = { at: 0, value: null };
+    res.json({ settings, active: await resolveAi().then((ai) => ({ provider: ai.provider, available: ai.available })) });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// --- Test de gekozen AI met één kort vraagje, zodat je meteen ziet of de
+// key/het model werkt (en welke provider effectief antwoordde). ---
+app.post("/api/ai-settings/test", async (_req, res) => {
+  try {
+    const started = Date.now();
+    const result = await callAi('Antwoord met exact het woord "ok".', { maxTokens: 20 });
+    if (!result.available) return res.status(503).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
+    res.json({ provider: result.provider, model: result.model, reply: result.text.slice(0, 80), ms: Date.now() - started, fallbackFrom: result.fallbackFrom });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
 });
 
 // --- Bulk add: paste any text (e.g. an Instagram caption) and save every
@@ -2017,7 +2465,8 @@ app.post("/api/verdicts/bulk", async (req, res) => {
     if (!ai.available) return res.status(400).json({ error: "Geen AI beschikbaar — start Ollama of zet een API-key." });
     // Bulk = tientallen calls. Standaard enkel via de gratis lokale Ollama;
     // een betalende key gebruiken moet een bewuste keuze zijn (force: true).
-    if (ai.provider !== "ollama" && !req.body?.force) {
+    const force = Boolean(req.body?.force);
+    if (ai.provider !== "ollama" && !force) {
       return res.status(400).json({ error: `Bulk zou nu via ${ai.provider} lopen (betalend). Start Ollama voor gratis lokale oordelen, of forceer bewust.`, needsForce: true });
     }
 
@@ -2027,7 +2476,7 @@ app.post("/api/verdicts/bulk", async (req, res) => {
       for (const repo of missing) {
         bulkVerdict.current = repo.fullName;
         try {
-          const result = await callAi(buildVerdictPrompt(repo, req.locale));
+          const result = await callAi(buildVerdictPrompt(repo, req.locale), { freeOnly: !force });
           if (!result.available) throw new Error("AI-provider weggevallen");
           await patchRepo(repo, { aiVerdict: result.text, aiVerdictAt: new Date().toISOString(), aiProvider: result.provider, aiVerdictLanguage: req.locale });
           consecutiveErrors = 0;

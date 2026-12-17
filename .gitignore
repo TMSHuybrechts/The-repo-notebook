@@ -5,3 +5,5 @@ build/icon.ico
 data/
 .env
 server*.log
+
+release/

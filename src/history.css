@@ -1,0 +1,16 @@
+.history-view { width: 100%; max-width: 1000px; margin: 0 auto; padding: 24px; overflow-y: auto; }
+.history-view > p, .history-day small, .history-day time { color: var(--muted); }
+.history-search { display: grid; gap: 8px; max-width: 440px; }
+.history-search input { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #0b111a; color: inherit; }
+.history-day { margin: 24px 0; }
+.history-day h3 { font-size: 15px; }
+.history-day ul { list-style: none; margin: 0; padding: 0; }
+.history-day li { border-bottom: 1px solid var(--line); }
+.history-day button { display: flex; justify-content: space-between; align-items: center; gap: 16px; width: 100%; min-height: 64px; padding: 12px; background: transparent; border: 0; text-align: left; color: inherit; }
+.history-day button:hover { background: #161b22; }
+.history-day button > span { display: grid; gap: 4px; min-width: 0; }
+.history-day strong { overflow-wrap: anywhere; }
+.history-day button small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-day time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.history-note { font-size: 12px; }
+.history-view :focus-visible { outline: 2px solid #58a6ff; outline-offset: 3px; }

@@ -45,6 +45,9 @@ import {
 import { bulkSave, bulkVerdictStatus, checkUpdates, clearTerminal, cloneRepo, deleteClone, diagnoseRepo, dockerStart, dockerStatus, dockerStop, harvest, importNotebook, importStars, installRepo, loadConfig, loadDuplicates, loadEnv, loadGraph, loadLog, loadMcpStatus, loadNotebook, loadRuntime, loadSuggestions, loadTerminal, loadTrending, openLocalRepo, pullRepo, refreshRepo, removeRepo, repoSize, repoVerdict, saveEnv, saveRepo, sendTerminalInput, setRepoMeta, startBulkVerdicts, startContainer, startRepo, startTerminal, stopRepo, stopTerminal } from "./api";
 import { GraphView, RelatedPanel } from "./graph-view.jsx";
 import { QuickstartView } from "./quickstart.jsx";
+import { HistoryView } from "./history-view.jsx";
+import { AutofixPanel } from "./autofix.jsx";
+import { AiSettingsDialog } from "./ai-settings.jsx";
 import { fileSize, languageColor, letters, repoLetter, shortDate, shortNumber } from "./format";
 import "./styles.css";
 
@@ -55,6 +58,8 @@ const STATUS = {
   archive: { label: "Archief", color: "#8b949e" }
 };
 const STATUS_ORDER = ["todo", "installed", "keep", "archive"];
+// Moet gelijk blijven aan de .slice(0, 40) in POST /api/notebook/bulk (server/index.js).
+const BULK_CHUNK = 40;
 
 const repoText = (repo) =>
   [repo.owner, repo.name, repo.fullName, repo.description, repo.language, repo.category, repo.note, repo.readme, ...(repo.topics || [])]
@@ -196,12 +201,14 @@ function App() {
   const [notice, setNotice] = useState("");
   const [catFilter, setCatFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [cloneFilter, setCloneFilter] = useState("");
   const [cloneFor, setCloneFor] = useState(null);
   const [trending, setTrending] = useState([]);
   const [trendingError, setTrendingError] = useState("");
   const [config, setConfig] = useState({ ai: false, token: false });
   const [addOpen, setAddOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
   const [view, setView] = useState("list");
   const [graph, setGraph] = useState(null);
   const [graphLoading, setGraphLoading] = useState(false);
@@ -351,9 +358,10 @@ function App() {
           (!letter || repoLetter(repo) === letter) &&
           (!catFilter || (repo.category || "") === catFilter) &&
           (!statusFilter || (repo.status || "") === statusFilter) &&
+          (!cloneFilter || (cloneFilter === "cloned") === Boolean(repo.localPath)) &&
           (!query.trim() || repoText(repo).includes(query.trim().toLowerCase()))
       ),
-    [repos, letter, catFilter, statusFilter, query]
+    [repos, letter, catFilter, statusFilter, cloneFilter, query]
   );
 
   const selected = repos.find((repo) => repo.id === selectedId) || filtered[0] || repos[0];
@@ -447,6 +455,8 @@ function App() {
 
   const openFromMap = (id) => {
     setCatFilter("");
+    setCloneFilter("");
+    setQuery("");
     setStatusFilter("");
     setLetter("");
     setSelectedId(id);
@@ -455,7 +465,7 @@ function App() {
 
   return (
     <main className="app">
-      <TopBar busy={busy} error={t(error)} notice={t(notice)} openAdd={() => setAddOpen(true)} openMcp={() => setMcpOpen(true)} query={query} setQuery={setQuery} save={save} setUrl={setUrl} url={url} />
+      <TopBar busy={busy} error={t(error)} notice={t(notice)} openAdd={() => setAddOpen(true)} openMcp={() => setMcpOpen(true)} openAi={() => setAiOpen(true)} query={query} setQuery={setQuery} save={save} setUrl={setUrl} url={url} />
       <TrendingTicker busy={busy} error={trendingError} onSave={saveTrending} repos={trending} />
       <div className="viewbar">
         <div className="viewbar-tools">
@@ -481,6 +491,9 @@ function App() {
           <button className={view === "harvest" ? "active" : ""} onClick={() => setView("harvest")} type="button">
             <Globe size={15} />{" "}{t("Oogst")}
           </button>
+          <button className={view === "history" ? "active" : ""} onClick={() => setView("history")} type="button">
+            <ClipboardList size={15} /> {t("Geschiedenis")}
+          </button>
         </div>
       </div>
       {view === "map" ? (
@@ -500,6 +513,10 @@ function App() {
         <section className="workspace map-mode">
           <QuickstartView dups={dups} onOpenRepo={openFromMap} />
         </section>
+      ) : view === "history" ? (
+        <section className="workspace map-mode">
+          <HistoryView repos={repos} onOpenRepo={openFromMap} />
+        </section>
       ) : view === "harvest" ? (
         <section className="workspace map-mode">
           <HarvestView onRepos={(items) => setRepos(sorted(items))} repos={repos} setNotice={setNotice} />
@@ -510,11 +527,16 @@ function App() {
         <NotebookList
           categories={categories}
           catFilter={catFilter}
+          cloneFilter={cloneFilter}
           filtered={filtered}
+          letter={letter}
+          query={query}
           repos={repos}
           selected={selected}
           setCatFilter={setCatFilter}
+          setCloneFilter={setCloneFilter}
           setLetter={setLetter}
+          setQuery={setQuery}
           setSelectedId={setSelectedId}
           setStatusFilter={setStatusFilter}
           statusFilter={statusFilter}
@@ -552,6 +574,7 @@ function App() {
         />
       )}
       {mcpOpen && <McpDialog onClose={() => setMcpOpen(false)} />}
+      {aiOpen && <AiSettingsDialog onClose={() => setAiOpen(false)} />}
     </main>
   );
 }
@@ -560,7 +583,7 @@ function looksLikeRepoUrl(text) {
   return /github\.com[/:][^/\s]+\/[^/\s]+/i.test(text || "");
 }
 
-function TopBar({ busy, error, notice, openAdd, openMcp, query, save, setQuery, setUrl, url }) {
+function TopBar({ busy, error, notice, openAdd, openAi, openMcp, query, save, setQuery, setUrl, url }) {
   const autoPasteFromClipboard = async () => {
     if (url.trim()) return; // niet overschrijven wat er al staat
     try {
@@ -585,6 +608,9 @@ function TopBar({ busy, error, notice, openAdd, openMcp, query, save, setQuery, 
         <LanguageSwitcher />
         <button className="mcp-chip" onClick={openMcp} title={t("MCP-server: koppel Claude Code, Codex of een andere agent")} type="button">
           <span /> MCP
+        </button>
+        <button className="mcp-chip ai-chip" onClick={openAi} title={t("Kies welke AI de app gebruikt (Ollama, Anthropic, OpenAI)")} type="button">
+          <span /> AI
         </button>
       </div>
       <form className="save-form" onSubmit={save}>
@@ -639,8 +665,9 @@ function HarvestView({ onRepos, repos, setNotice }) {
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
   const [picked, setPicked] = useState(() => new Set());
+  const [progress, setProgress] = useState("");
 
-  const have = useMemo(() => new Set((repos || []).map((r) => r.id)), [repos]);
+  const have =useMemo(() => new Set((repos || []).map((r) => r.id)), [repos]);
   const candidates = result?.candidates || [];
   const freshIds = useMemo(() => candidates.filter((c) => !have.has(c.id)).map((c) => c.id), [candidates, have]);
 
@@ -671,21 +698,50 @@ function HarvestView({ onRepos, repos, setNotice }) {
     });
 
   const save = async () => {
-    const slugs = candidates.filter((c) => picked.has(c.id)).map((c) => `${c.owner}/${c.name}`);
-    if (!slugs.length || saving) return;
+    // De server haalt alleen "github.com/owner/repo"-links uit de tekst en
+    // verwerkt er maximaal BULK_CHUNK per call: dus volledige URLs, in porties.
+    const urls = candidates.filter((c) => picked.has(c.id)).map((c) => `https://github.com/${c.owner}/${c.name}`);
+    if (!urls.length || saving) return;
     setSaving(true);
     setError("");
+    const totals = { added: 0, existed: 0, failed: [] };
+    let lastRepos = null;
+    let stoppedByLimit = false;
     try {
-      const res = await bulkSave(slugs.join("\n"));
-      onRepos(res.repos);
-      setNotice(t("Oogst binnen: {0} nieuw", [res.added.length]) + (res.existed.length ? t(", {0} bestonden al", [res.existed.length]) : "") + (res.failed.length ? t(", {0} mislukt", [res.failed.length]) : "") + ".");
-      setResult(null);
-      setSource("");
-      setPicked(new Set());
+      for (let start = 0; start < urls.length && !stoppedByLimit; start += BULK_CHUNK) {
+        setProgress(`${Math.min(start, urls.length)}/${urls.length}`);
+        const res = await bulkSave(urls.slice(start, start + BULK_CHUNK).join("\n"));
+        lastRepos = res.repos;
+        totals.added += res.added.length;
+        totals.existed += res.existed.length;
+        totals.failed.push(...res.failed);
+        stoppedByLimit = res.failed.some((f) => /\((403|429)\)|rate limit/i.test(f.error || ""));
+      }
+      if (lastRepos) onRepos(lastRepos);
+      const left = urls.length - totals.added - totals.existed - totals.failed.length;
+      setNotice(
+        t("Oogst binnen: {0} nieuw", [totals.added]) +
+          (totals.existed ? t(", {0} bestonden al", [totals.existed]) : "") +
+          (totals.failed.length ? t(", {0} mislukt", [totals.failed.length]) : "") +
+          "." +
+          (stoppedByLimit ? " " + t("GitHub-limiet bereikt (geen GITHUB_TOKEN ingesteld): wacht tot het uur om is of zet een token.") : "") +
+          (left > 0 ? " " + t("{0} nog niet verwerkt: haal de lijst opnieuw op.", [left]) : "")
+      );
+      if (stoppedByLimit) {
+        // Wat al binnen is niet nog eens aanvinken: dat kost alleen extra API-calls.
+        const saved = new Set((lastRepos || []).map((r) => r.id));
+        setPicked((prev) => new Set([...prev].filter((id) => !saved.has(id))));
+      } else {
+        setResult(null);
+        setSource("");
+        setPicked(new Set());
+      }
     } catch (err) {
+      if (lastRepos) onRepos(lastRepos);
       setError(err.message || "Bewaren mislukt.");
     } finally {
       setSaving(false);
+      setProgress("");
     }
   };
 
@@ -784,7 +840,7 @@ function HarvestView({ onRepos, repos, setNotice }) {
           <div className="harvest-actions">
             <button className="primary" disabled={!picked.size || saving} onClick={save} type="button">
               {saving ? <Loader2 className="spin" size={16} /> : <Plus size={16} />}
-              {t("Bewaar geselecteerde ({0})", [picked.size])}
+              {saving && progress ? t("Bezig… {0}", [progress]) : t("Bewaar geselecteerde ({0})", [picked.size])}
             </button>
             <button className="ghost" onClick={() => { setResult(null); setSource(""); setPicked(new Set()); }} type="button">
               <X size={16} />{" "}{t("Wis")}
@@ -883,19 +939,55 @@ function LetterRail({ groups, letter, setLetter }) {
   );
 }
 
-function NotebookList({ categories, catFilter, filtered, repos, selected, setCatFilter, setLetter, setSelectedId, setStatusFilter, statusFilter }) {
+function RepoStatsMenu({ cloneFilter, repos, setCloneFilter }) {
+  const cloned = repos.filter((repo) => repo.localPath).length;
+  const rows = [
+    { key: "", label: t("Totaal"), count: repos.length },
+    { key: "cloned", label: t("Gekloond"), count: cloned },
+    { key: "notcloned", label: t("Niet gekloond"), count: repos.length - cloned }
+  ];
+  return (
+    <details className="stats-menu">
+      <summary title={t("Aantal repo's en hoeveel gekloond")}>
+        {repos.length} · <HardDriveDownload size={13} /> {cloned} <ChevronDown size={13} />
+      </summary>
+      <div className="stats-pop">
+        {rows.map((row) => (
+          <button className={cloneFilter === row.key ? "active" : ""} key={row.key || "all"} onClick={() => setCloneFilter(row.key)} type="button">
+            <span>{row.label}</span>
+            <b>{row.count}</b>
+          </button>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function NotebookList({ categories, catFilter, cloneFilter, filtered, letter, query, repos, selected, setCatFilter, setCloneFilter, setLetter, setQuery, setSelectedId, setStatusFilter, statusFilter }) {
   const grouped = filtered.reduce((map, repo) => {
     const key = repoLetter(repo);
     return { ...map, [key]: [...(map[key] || []), repo] };
   }, {});
-  const activeFilters = catFilter || statusFilter;
+  const searchText = query.trim();
+  const activeHints = [
+    letter && t("letter {0}", [letter]),
+    searchText && t("zoekterm \"{0}\"", [searchText]),
+    catFilter && t("categorie {0}", [catFilter]),
+    statusFilter && t("status {0}", [STATUS[statusFilter] ? t(STATUS[statusFilter].label) : statusFilter]),
+    cloneFilter && (cloneFilter === "cloned" ? t("gekloond") : t("niet gekloond"))
+  ].filter(Boolean);
+  const activeFilters = activeHints.length > 0;
 
   return (
     <aside className="notebook">
       <div className="list-head">
-        <span>{filtered.length === repos.length ? `${repos.length} repositories` : `${filtered.length} / ${repos.length}`}</span>
+        <span title={activeFilters ? t("Gefilterd op: {0}", [activeHints.join(", ")]) : undefined}>
+          {activeFilters ? t("{0} van {1}", [filtered.length, repos.length]) : t("{0} repositories", [repos.length])}
+          {activeFilters && <small style={{ display: "block", opacity: 0.7 }}>{activeHints.join(" · ")}</small>}
+        </span>
+        <RepoStatsMenu cloneFilter={cloneFilter} repos={repos} setCloneFilter={setCloneFilter} />
         {activeFilters && (
-          <button onClick={() => { setCatFilter(""); setStatusFilter(""); setLetter(""); }}>{t("Wis filters")}{" "}<X size={13} />
+          <button onClick={() => { setCatFilter(""); setStatusFilter(""); setLetter(""); setQuery(""); setCloneFilter(""); }}>{t("Wis filters")}{" "}<X size={13} />
           </button>
         )}
       </div>
@@ -1621,6 +1713,13 @@ function RuntimePanel({ onRepoUpdate, repo }) {
             {t("Laatste fout ({0}, {1}): {2}", [repo.lastError.op, shortDate(repo.lastError.at), repo.lastError.message])}
           </div>
         )}
+        <AutofixPanel
+          canStart={Boolean(start)}
+          onRepoUpdate={onRepoUpdate}
+          onRuntime={setRuntime}
+          repo={repo}
+          runtimeRunning={Boolean(runtime?.running)}
+        />
         {repo.lastDiagnosis && (
           <div className="diagnose-block">
             <div className="diagnose-head">

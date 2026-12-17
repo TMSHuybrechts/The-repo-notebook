@@ -50,3 +50,6 @@ The trending ticker uses GitHub Search API data. It first looks for repositories
 - The MCP HTTP endpoint sits behind the same loopback host/origin guard as the rest of the app.
 - Terminal sessions are only created for saved repositories whose guarded clone directory exists; input goes to the shell's stdin as plain lines.
 - README content is stored locally and displayed as plain Markdown text, avoiding HTML injection and keeping long content constrained inside the README panel.
+
+## Node quickstart
+Native install and start use pnpm when declared by packageManager, or when a pnpm lockfile exists without a manager declaration. Windows resolves the installed pnpm executable or JS CLI without a shell. Repo Notebook does not install a global manager. A bare extensionless Unix launcher is not offered as a native Windows command; the Linux container evaluates its own plan. The problem log records past attempts, not a new compatibility check.
